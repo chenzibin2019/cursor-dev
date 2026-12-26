@@ -35,7 +35,7 @@ Order Rules".
 | `cursor-bdd` | BDD engine (section 3) | nothing |
 | `cursor-model` | JSON spec, lowered IR with guarded facts, validation (section 4) | serde, serde_json, smallvec, rustc-hash |
 | `cursor-rules` | clause database, A-B rules, stringent rules, levels, sequence check (section 5) | nothing |
-| `cursor-core` | `sym`, `igp`, `fwd`, `bgp`, `pipeline` (sections 6 to 10) | bdd, model, rules, smallvec, rustc-hash, rayon, serde |
+| `cursor-core` | `sym`, `igp`, `fwd`, `bgp`, `ebgp`, `pipeline` (sections 6 to 10) | bdd, model, rules, smallvec, rustc-hash, rayon, serde |
 | `cursor-scenarios` | PRNG, topologies, the nine scenario generators, `fm2mcrr-rehome` and the Clos refresh (section 11) | model, serde_json |
 | `cursor-cli` | `cursor gen`, `cursor synth` (section 12) | core, model, scenarios, clap, serde, serde_json, mimalloc (default feature) |
 | `cursor-testkit` | test-only references and brute force (section 13) | bdd, model, rules, core |
@@ -51,8 +51,9 @@ Order Rules".
 - **Presence**: when a configuration element exists: `Always`, `Before(u)` (only while `u` is not
   applied, guard `NOT v_u`), `After(u)` (only once `u` is applied, guard `v_u`).
 - **Guarded fact**: a configuration element together with its presence.
-- **Task**: one independent unit of symbolic execution (one IGP destination, or one group of BGP
-  prefix classes). Each task has its own BDD manager and its own local variable numbering.
+- **Task**: one independent unit of symbolic execution (one IGP destination, one group of BGP
+  prefix classes, or one prefix class of an eBGP fabric). Each task has its own BDD manager and
+  its own local variable numbering.
 
 ## 3. `cursor-bdd`
 
@@ -311,17 +312,36 @@ the decision to switch is taken outside this crate.
 }
 ```
 
+A network that runs eBGP between its own routers, such as a data-center fabric (section 9, "eBGP
+fabrics"), also has `asns` and `ebgp`, and no `ibgp` (`examples/ebgp.json` is complete):
+
+```json
+{
+  "asns": [{"router": "spine", "asn": 65000}, {"router": "leaf", "asn": 65001}],
+  "ebgp": [{"a": "leaf", "b": "spine"}],
+  "external": [{"router": "leaf", "prefix": "rack"}]
+}
+```
+
 - Links are bidirectional. `weight` sets both directions; `weight_ab` / `weight_ba` set them
   separately. Internally every link is two directed links.
 - iBGP `kind` is `"peer"` or `"client"`. `"client"` means **`b` is a route-reflector client of `a`**.
-- External route attributes default to `local_pref` 100, `as_path_len` 0, `origin` 0, `med` 0.
-- `ibgp`, `external`, `updates` and `properties` may be omitted (empty); `routers` and `links` are
-  required (`"links": []` for a network without links). Unknown fields are rejected.
+- `asns` gives routers their AS number (two or four octets). Every router with an eBGP session
+  needs one.
+- `ebgp` lists eBGP sessions between two routers of the instance. Each runs over a cable of its
+  own between the two, so the cable is not listed in `links`, which are the IGP's.
+- `external` holds the routes that enter the network: a prefix that the router originates, or one
+  that it learned over eBGP from outside `routers`. The attributes default to `local_pref` 100,
+  `as_path_len` 0, `origin` 0, `med` 0.
+- `asns`, `ibgp`, `ebgp`, `external`, `updates` and `properties` may be omitted (empty); `routers`
+  and `links` are required (`"links": []` for a network without links). Unknown fields are
+  rejected.
 - Deltas, one object with one key each:
   `set_weight {a, b, weight}` (both directions; add `"directed": true` for `a -> b` only),
   `add_link {a, b, weight}`, `remove_link {a, b}`,
   `add_session {a, b, kind}`, `remove_session {a, b}`, `set_session {a, b, kind}` (replace the
-  existing session between `a` and `b` by this one),
+  existing iBGP session between `a` and `b` by this one),
+  `add_ebgp {a, b}`, `remove_ebgp {a, b}` (the eBGP session together with its cable),
   `add_external {router, prefix, ...attrs}`, `remove_external {router, prefix}`,
   `set_external {router, prefix, ...attrs}`.
 - Properties: `reachability {src, dst}` or `{src, prefix}`; `waypoint {src, dst | prefix, via}`;
@@ -343,12 +363,15 @@ pub struct Link {                       // directed
 }
 pub enum SessionKind { Peer, Client }   // Client: `b` is a client of `a`
 pub struct SessionFact { pub a: RouterId, pub b: RouterId, pub kind: SessionKind, pub presence: Presence }
+pub struct EbgpFact { pub a: RouterId, pub b: RouterId, pub presence: Presence }
 pub struct RouteAttrs { pub local_pref: u32, pub as_path_len: u32, pub origin: u8, pub med: u32 }
 pub struct ExternalFact { pub router: RouterId, pub prefix: PrefixId, pub attrs: RouteAttrs, pub presence: Presence }
 
 pub struct Network {
     pub routers: Vec<String>, pub updates: Vec<String>, pub prefixes: Vec<String>,
-    pub links: Vec<Link>, pub sessions: Vec<SessionFact>, pub externals: Vec<ExternalFact>,
+    pub asns: Vec<Option<u32>>,         // per router
+    pub links: Vec<Link>, pub sessions: Vec<SessionFact>, pub ebgp: Vec<EbgpFact>,
+    pub externals: Vec<ExternalFact>,
     pub properties: Vec<Property>,      // wildcards already expanded into instances, in a deterministic order
 }
 ```
@@ -360,7 +383,10 @@ element added by `u` gets `After(u)`; removed by `u`, `Before(u)`.
 Validation (errors name the offending items): unknown router, prefix or update names; duplicate
 names; duplicate links or sessions; self-loops; weights outside the allowed range; removing or
 modifying something that does not exist; adding something that exists; **any element touched by
-more than one update**; properties with unknown names.
+more than one update**; properties with unknown names; a second AS number for a router; the
+reserved AS numbers 0 (RFC 7607), 65535 and 4294967295 (RFC 7300); an eBGP session at a router
+without an AS number or between two routers of one AS; an iBGP session between two routers of
+different ASes.
 
 Helpers the engine needs: number of routers / updates / prefixes; a CSR of incoming directed links
 per router; `igp_is_dynamic()` (some link fact is not `Always`); `links_change_existence()` (some
@@ -370,9 +396,9 @@ Orders the rest of the code may rely on:
 
 - spec link `i` becomes the directed links `2i` (`a -> b`) and `2i + 1` (`b -> a`); links added by
   updates follow in update order, so the reverse of directed link `l` is always `l ^ 1`;
-- sessions and external routes: initial facts in spec order, then facts created by updates in
-  update order; a changed fact keeps its slot with `Before(u)` and its replacement is appended with
-  `After(u)`;
+- iBGP sessions, eBGP sessions and external routes, each in a list of its own: initial facts in
+  spec order, then facts created by updates in update order; a changed fact keeps its slot with
+  `Before(u)` and its replacement is appended with `After(u)`;
 - prefixes: order of first appearance (initial external routes, then deltas). A prefix exists only
   if some external route, initial or added, names it;
 - property instances: spec order; a wildcard source is the outer loop and a wildcard destination
@@ -1133,6 +1159,20 @@ label DAGs of IGP tasks and of BGP properties), and `FirstUse` and `Boundary` gi
 guards, node for node, in every run without targets. `boundary_order()` still computes the
 prediction of a run without targets, for measurements.
 
+**eBGP runs** (section 9, "eBGP fabrics") with targets use the same order: steps 2 to 5 with one
+edge per update, between the two routers of its session. Their prediction counts sessions instead
+of adding weights. Breadth-first searches give, per router `x`, the shortest AS path it can have
+in some state (`shortest`, over the sessions that exist in some state), a bound on its best path
+in every state (`longest`, over the sessions that always exist) and the fewest sessions from `x`
+to a target (`to_target`). The session between `x` and `y` is predicted iff, in one of its two
+directions, `shortest[x] + 1 + to_target[y]` is at most the largest `longest` of a target.
+Origins whose route always exists are one vertex with the destination; the update of any other
+external route is an edge to it. The searches leave loop detection out, so the prediction can miss
+an update that the run meets. Such an update gets its variable on first use, and nothing but the
+order depends on the prediction. On the Clos refresh of section 11 the order decides the number of
+rules: with first use the violations have other, larger covers, 3,072 rules instead of 952 at 8
+pods for the same unsafe states.
+
 The run is not the only place where nodes are created: the dynamic programs of section 8 and the
 conjunctions with route guards follow it (cover extraction runs in a separate manager). The
 pipeline therefore checks the budget again after every finished instance (section 10).
@@ -1583,6 +1623,70 @@ the relaxed violation, here taken as the violation itself. Consequences:
 Waypoint instances whose waypoint announces no route of the class, waypoint instances towards
 routers, and reachability and multi-path instances are not affected.
 
+### eBGP fabrics
+
+With eBGP sessions between the routers of the instance (`Network::ebgp`) prefixes are routed by an
+executor of their own, `cursor-core::ebgp`. It is made for the data-center design of RFC 7938, in
+which eBGP is the only routing protocol; BiNode and the route multiplexing graph are not used.
+
+**Model.** A session is single-hop and runs over the cable between its two routers. The two have
+one presence, the next hop of a route is the neighbour that announced it, and no IGP is consulted.
+In every configuration:
+
+1. a router announces its best route on each of its sessions, with its own AS number prepended;
+2. a router drops a route whose AS path contains its own number (loop detection);
+3. it prefers the shortest AS path, and forwards over all routes of that length whatever numbers
+   they contain ("multipath relax"; RFC 7938, section 6.2);
+4. of these it announces one, the first: its own external route, else the route of the neighbour
+   with the lowest router id. With `--no-ecmp` it also forwards over that one only.
+
+Nothing else ranks routes: no local preference is set, and origin and MED are taken to be equal, as
+the policies of RFC 7938, section 6.1, make them. Each configuration then has exactly one stable
+outcome, whatever the order of the messages: by induction on the length `l`, which routers have a
+best path of length `l`, and which route each of them announces, follows from the routers with
+shorter ones. Forwarding has no loops, because every hop shortens the path by one.
+
+**The run** (`ebgp::run`) computes this for all configurations at once, length by length. An
+*offer* is a route on its way to a router: the neighbour it comes from (or the router's own
+external route), the AS numbers on its path, and its guard. For each router with offers of the
+current length:
+
+- each guard loses the states in which the router is settled, that is, has a shorter path;
+- what is left of the offers of one neighbour is a next hop, and the OR over all neighbours is the
+  guard of the router's label for this length;
+- the router announces, per set of AS numbers, the offers with that set in the states in which no
+  neighbour before theirs has one. Each announcement is an offer of the next length to every
+  neighbour, its guard conjoined with the presence of the session. Neighbours that drop it or are
+  settled in every state are left out.
+
+The run ends when no offer is left, or when all targets (the sources of the task's instances) are
+settled in every state.
+
+**The AS numbers carried** are only those that several routers have, as interned sets. If the
+number on the path belongs to the receiver alone, the receiver itself announced a part of that
+path, in every state in which the route exists. It has a shorter path there, so the offer is no
+candidate whether it is dropped or not. In the Clos fabric the numbers of the ToRs never matter,
+and those of the spines and of the pods do.
+
+**Properties.** The result is a `LabelDag` (section 7) towards an extra node behind the origins:
+the cost of a label is the length of the AS path, its edges are the next hops, and an origin's
+external route is an edge to the extra node. Reachability is violated where the source is not
+settled, and waypoint and multi-path instances run the programs of section 8 on it. Corner checks
+and covers are those of every other task.
+
+**Classes and tasks.** Prefixes whose external routes agree in router, path length and presence
+form one class, and each class is one task. In the Clos fabric every rack is a class of its own.
+The variables are allocated in the boundary order (section 7, "Variable order"), and the node
+budget follows the rules of `igp::run`: a check per label, and a collection that keeps the label
+DAG and the offers still to be read.
+
+**What is refused** (`Error::Unsupported`, only when a property asks for a prefix): iBGP sessions
+in the same network, because a router would have to rank the routes of both; and an external route
+to such a prefix with a local preference, origin or MED other than the default. Route filters,
+`allowas-in`, communities, aggregation and parallel sessions between two routers cannot be
+written in the input. A property towards a router is about `links`, as in any other network; in
+a fabric without an IGP ask for a prefix that the router originates.
+
 ### Limits of the model (documented, not fixed)
 
 Two costs are inherent in representing the result exactly and were measured (README, "Limits"):
@@ -1595,7 +1699,9 @@ requiring IGP reachability between its endpoints. External routes are guarded in
 routers; the customer / peer / provider split of the paper's Case 3 is not built. A router always
 prefers its own eBGP-learned route, and a reflector a client-learned one, whatever the local
 preference of a route learned from elsewhere: that is the BiNode assumption above, not BGP's
-decision process, and it is where this model differs from a network whose policies break it.
+decision process, and it is where this model differs from a network whose policies break it. The
+model of "eBGP fabrics" has no such assumption, but it knows no preference besides the length of
+the AS path.
 
 ## 10. `cursor-core::pipeline`
 
@@ -1627,7 +1733,7 @@ pub enum Error {
                   fallback: Box<FallbackStats> },              // rules that admit no order
     SearchBudget { limit: u64, fallback: Box<FallbackStats> },  // max_conflicts spent
     RmgCycle { routers: Vec<RouterId> },
-    Unsupported { what: String },                            // kept for callers; no longer produced
+    Unsupported { what: String },                            // section 9, "eBGP fabrics"
     ThreadPool { message: String },
 }
 pub fn analyze(net: &Network, opts: &Options) -> Result<Analysis, Error>;                // every instance exactly
@@ -1646,7 +1752,8 @@ pub struct LearnStats { /* the learn search's counters */ }
    - internal destination `d`, waypoint or multi-path: one weighted IGP task per `d`, planned
      with the block-cut tree (section 7) into static verdicts and restricted runs, each run in a
      freshly reset context with the instance sources as early-exit targets;
-   - prefix destinations: BGP tasks as in section 9.
+   - prefix destinations: BGP tasks as in section 9; in a network with eBGP sessions between its
+     routers, one eBGP task per class of prefixes instead (section 9, "eBGP fabrics").
 2. **Run tasks** on a rayon pool of `threads` workers created for the call, each worker with its
    own `Ctx` that is `reset` at the start of every task, and with a large stack (BDD recursion
    depth is the number of variables on a path). Collect per-task results in task order. The
@@ -1675,11 +1782,13 @@ pushes, pruned pushes, BDD nodes created, peak nodes (also of the cover managers
 lookups and hits, collections during cover extraction, cubes, clauses before
 and after normalization, levels, and for BGP: classes, collapsed classes, RMG nodes and edges,
 nodes visited, pushes, candidates, sweeps, cost tiers, IGP runs and how many of them were run
-towards property sources; `igp_rounds`, the runs of the executor made by IGP tasks, rounds of the
-refinement included; `cover_rebuilds` and `cover_rebuilds_used`, the violations rebuilt in the
-weight order for their cover and those whose cover was extracted there (section 8);
-`small_covers`, the violations whose cover was computed on truth tables (section 6); for the lazy pipeline below: deferred and covered instances, relaxed
-cubes, second-round tasks; instances read by egress; collections made to stay within the budget)
+towards property sources; for eBGP fabrics `ebgp_classes`, `ebgp_labels` (one per router and
+AS-path length) and `ebgp_announcements`; `igp_rounds`, the runs of the executor made by IGP
+tasks, rounds of the refinement included; `cover_rebuilds` and `cover_rebuilds_used`, the
+violations rebuilt in the weight order for their cover and those whose cover was extracted there
+(section 8); `small_covers`, the violations whose cover was computed on truth tables (section 6);
+for the lazy pipeline below: deferred and covered instances, relaxed cubes, second-round tasks;
+instances read by egress; collections made to stay within the budget)
 plus wall time per phase. `time_levels` is the level-based attempt (also when it finds a cycle),
 `time_synth` everything after merging, the fallback included. `Stats::fallback` is `Some` iff the
 fallback ran and found the order: `FallbackStats` has `rule_updates`, `passes` (`rounds`),
@@ -1702,13 +1811,14 @@ of threads.
 `max_bdd_nodes` bounds what one task may hold: its live nodes are at most the budget, and no
 manager of a worker ever holds more than twice the budget, in any phase.
 
-The soft checks bound the live nodes. `igp::run` checks the budget once per label (section 7).
+The soft checks bound the live nodes. `igp::run` checks the budget once per label (section 7), and
+so does `ebgp::run`, by the same rules.
 The pipeline checks it again after every finished instance, in every task kind, because the
 dynamic programs and the conjunctions with route guards that follow a run create nodes as well.
 A BGP task over the budget fails with `TaskTooLarge`: it holds route guards and label DAGs that
-are still needed, so nothing can be collected. A connectivity or IGP task holds only the label
-DAG of its current run at that point: it first collects garbage with that DAG as the roots and
-fails only if the live nodes still take more than seven eighths of the budget. Cover extraction
+are still needed, so nothing can be collected. A connectivity, IGP or eBGP task holds only the
+label DAG of its current run at that point: it first collects garbage with that DAG as the roots
+and fails only if the live nodes still take more than seven eighths of the budget. Cover extraction
 runs in a separate manager with the same rule (section 8).
 
 The hard limit bounds every phase between the checks. Each worker's two managers get the node
@@ -1717,9 +1827,9 @@ creating nodes and enters the overflow state (section 3), in which every operati
 once with a meaningless result; before this limit a task was measured at 57 million nodes
 against a budget of 33.5 million, most of them garbage of the cover extraction. The overflow is
 checked wherever a BDD result leaves the task's manager or decides something visible outside:
-once per label in the IGP run and once at its end (so a label DAG, also one a BGP task caches,
-is never built from overflowed guards), once per RMG node in the BGP propagation (next to the
-budget check), at the start of `finish_instance` (before the corner checks, the emptiness test
+once per label in the IGP or eBGP run and once at its end (so a label DAG, also one a BGP task
+caches, is never built from overflowed guards), once per RMG node in the BGP propagation (next to
+the budget check), at the start of `finish_instance` (before the corner checks, the emptiness test
 and the cover), in `fit_budget` and in the BGP task's budget check (before a deferred
 instance's relaxed violation is used), and in `Ctx::emit_clauses`. An overflow is reported as
 `TaskTooLarge`, with the wording of the budget errors of the same task; so is a cover that needs
@@ -1949,13 +2059,39 @@ it builds its own fabric instead of taking a `Topology`.
 
 **Fabric**, from `clos:<pods>[:<planes>:<spines>:<tors>]` (defaults 4, 4, 4): `planes` spine
 planes of `spines` spines each (`s<p>.<j>`); `pods` pods, each with `tors` ToRs (`t<q>.<i>`) and one
-fabric switch per plane (`f<q>.<p>`). Every ToR is linked to every fabric switch of its pod, and
-`f<q>.<p>` to every spine of plane `p`. All links have weight 1, so ECMP spreads traffic between
-two ToRs over `planes * spines` shortest paths (4 hops) when they are in different pods and over
-`planes` (2 hops) inside a pod.
+fabric switch per plane (`f<q>.<p>`). Every ToR is cabled to every fabric switch of its pod, and
+`f<q>.<p>` to every spine of plane `p`.
+
+**Routing**: eBGP only, set up as RFC 7938 describes it for Clos data centers.
+
+- *Sessions* (section 5.2.1 of the RFC): one single-hop eBGP session per cable, in `ebgp`. `links`
+  is empty and there is no `ibgp`.
+- *AS numbers* (section 5.2.1): one for all spines, one per pod for its fabric switches, one per
+  ToR. With two octets there are 1,023 private numbers, too few from 205 pods of 4 ToRs on. Section
+  5.2.2 names two ways out: ToRs of different pods share numbers and accept their own on a path
+  (`allowas-in`), or private numbers of four octets (4200000000 to 4294967294, RFC 6996). The
+  generator does the latter, with the tier, the pod and the ToR readable in the digits:
+
+  | Switches | AS number |
+  |---|---|
+  | every spine, old or new | 4200000000 |
+  | the fabric switches of pod `q`, old or new | 4210000000 + `q` |
+  | ToR `t<q>.<i>` | 4220000000 + 1000 `q` + `i` |
+
+  These are enough for 74,967 pods of 1,000 ToRs, and `clos:` accepts no larger fabric.
+- *Policy*: a ToR originates the prefix of its rack (`rack<q>.<i>`, in `external`), and nothing
+  else is originated: no addresses of point-to-point links and no summaries (section 5.2.3).
+  There is no route filter, and no attribute is set. Every switch forwards over all shortest AS
+  paths (section 6.1).
+
+The AS numbers take the place of filters. A spine drops every route that has passed another spine,
+and a fabric switch every route that has passed a fabric switch of its own pod, so a route goes up
+once and down once. Two racks in different pods have `planes * spines` such paths (4 AS numbers
+each), two racks in one pod have `planes` (2 AS numbers). A new switch takes over the AS number of
+its tier, so its neighbours keep the AS number that they expect on the port.
 
 **Refresh.** New switches replace old ones at two tiers. A new switch is in the instance from
-the start without links; an old one ends without links.
+the start without sessions; an old one ends without sessions.
 
 - Spines: in planes `0..spine_planes` (default `planes / 2`), spines `0..spine_swaps` (default
   1; at most `spines - 1`) are replaced by `ns<p>.<j>`.
@@ -1964,8 +2100,9 @@ the start without links; an old one ends without links.
   spine_planes)` for the `k`-th such pod: only planes without spine replacements, rotating.
 
 Every port of the switches that stay is in use, so a new switch is cabled by moving the cables of
-the switch it replaces, one at a time. One update per cable, removing the old link and adding the
-new one on the same port of the switch that keeps it:
+the switch it replaces, one at a time. One update per cable, removing the session to the old
+switch and adding the one to the new switch on the same port of the switch that keeps it
+(`remove_ebgp` and `add_ebgp`):
 
 | Update | Moves | Count |
 |---|---|---|
@@ -1977,11 +2114,12 @@ Order in the file: `up-` by plane, spine, pod; then per swapped fabric switch it
 spine), then its `tor-` (by ToR). With `free_ports` (switches with spare ports) every move is
 two updates instead, `add-<keeper>-<new>` and `rm-<keeper>-<old>`.
 
-**Properties**: `multipath` for every pair of ToRs: at least `min_paths` paths (default `planes *
-spines - ceil(spines / 2)`, 14 of 16) between pods, `planes - 1` (3 of 4) inside a pod.
+**Properties**: `multipath` for every pair of ToRs, from the first one to the prefix of the
+second: at least `min_paths` paths (default `planes * spines - ceil(spines / 2)`, 14 of 16) between
+pods, `planes - 1` (3 of 4) inside a pod. The way back has the same paths, reversed, and needs no
+property of its own.
 
-What a move does to the path counts (all paths are 4-hop up-down paths, because every plane
-keeps an old spine and every pod keeps its other fabric switches):
+What a move does to the path counts (all paths go up once and down once):
 
 - `up-` in pod `q` for spine position `(p, j)`: racks of `q` and of a pod that has not made the
   same move share no spine at that position: one path less for every rack pair between the two
@@ -2009,6 +2147,17 @@ a pod in the middle of its swap must agree with every other pod on which of the 
 uses. With the default slack, a hand-built variant of that layout had a safe order with two
 swapped pods in the plane and none with three (the exact search proved it).
 
+**Against an IGP.** The first version of this scenario ran an IGP with equal link weights on the
+same fabric. In a state in which loop detection leaves two racks a path at all, the paths that it
+leaves are exactly the shortest ones (4 hops between pods, 2 inside a pod), so the IGP uses the
+same. In a refresh with new spines this holds for every pair of racks in every state, because each
+plane keeps an old spine and the planes with new spines keep their fabric switches. The violated
+states are then the same, and so were the rules in every instance compared (README). Without new
+spines (`--spine-planes 0`) and with few planes, two pods can lose all of these paths for a while.
+An IGP then goes through a third pod, down to one of its racks and up again. With eBGP the fabric
+switches of that pod drop the route, which has passed their AS, and the racks are cut off. So every
+state that is unsafe with the IGP is unsafe with eBGP, and some states are unsafe with eBGP only.
+
 ## 12. `cursor-cli`
 
 ```
@@ -2025,7 +2174,10 @@ cursor synth <FILE | -> [--threads N] [--no-ecmp] [--max-cubes N] [--max-nodes N
 ```
 
 `gen` writes the instance as JSON (compact unless `--pretty`) and a one-line summary to stderr
-(routers, links, sessions, updates, properties, reflectors, egress routers).
+(routers, links, sessions, updates, properties, reflectors, egress routers; for `clos-refresh`
+routers, eBGP sessions, updates, properties and the new switches). `clos-refresh` takes `--topology
+clos:<pods>[:<planes>:<spines>:<tors>]` and the flags `--spine-planes`, `--spine-swaps`,
+`--fabric-every`, `--min-paths` and `--free-ports` (section 11).
 
 `synth` reads an instance and writes JSON:
 
@@ -2085,10 +2237,10 @@ script (`write_smt2`, section 5, update names in the comments) through the hook 
 `synthesize_with`: whenever the rules were derived, whatever the ordering then gives, and not when
 an end configuration is unsafe. An I/O error on it is a failure with exit code 1.
 
-`--igp-order` selects the variable order of the IGP runs (`Options::igp_order`, section 7,
+`--igp-order` selects the variable order of the IGP and eBGP runs (`Options::igp_order`, section 7,
 "Variable order"): `boundary` (the default) or `first-use`. `boundary` applies to the runs with
-targets only; a run without targets allocates on first use under either value. The rules describe the same functions
-either way; their number after normalization can differ. `--no-igp-refine` turns
+targets only; a run without targets allocates on first use under either value. The rules describe
+the same functions either way; their number after normalization can differ. `--no-igp-refine` turns
 `Options::igp_refine` off (section 7, "Refinement of the update set"): every run of an IGP task
 then has a variable for every update of its corridor. Again the functions are the same and the
 covers can differ; `stats.igp_rounds` counts the runs made. `--cover-order` selects the
@@ -2107,7 +2259,7 @@ order found is safe either way, the rules reported can differ (section 10). `--e
 turns `egress_waypoints` on: a waypoint towards a prefix that the waypoint router announces then
 means "the source selects the waypoint as egress" (section 9). An order found with it is also
 safe under the default reading; an instance can be unsafe at an end (exit code 3) under this
-reading only.
+reading only. Neither option has an effect in a network with eBGP sessions between its routers.
 
 Failures go to stderr as readable text with names, never ids: for an unsafe end configuration the
 property instances and which end (the first 20, then a count); for cyclic stringent rules with
@@ -2142,6 +2294,28 @@ Test-only. Contains the one place where configuration states are enumerated.
 - **Brute force for tiny instances** (at most 10 updates): for each of the `2^n` assignments build
   the concrete configuration, run plain Dijkstra and a plain BiNode evaluation, check each property
   instance, and compare with "some clause of that instance is true at this assignment".
+- **eBGP fabrics** (`src/path_vector.rs`, `tests/ebgp.rs`). The reference plays the protocol out
+  in one configuration: in rounds, every router with a changed neighbour takes the whole AS paths
+  that its neighbours announce, drops those with its own number and keeps all of the shortest,
+  until nothing changes. On random networks of 3 to 8 routers, few or many of them in one AS, with
+  at most 9 updates and several origins per prefix, in every state, with and without ECMP:
+  the best length and the next hops of every router are those of the symbolic run (3,000 networks,
+  2,643,337 tables, 211,448 of which would differ without loop detection); `analyze` reports the
+  same unsafe instances, and the clauses of an instance are true in exactly the states in which
+  the reference violates it (685,303 checks); every order that `synthesize` finds passes the
+  concrete walk (5,829 orders). The reference started from the stable state of another random
+  configuration ends in the same state as from nothing (4,000 networks). One and four threads
+  give the same result; a tight node budget gives the same result or `TaskTooLarge`. Unit tests
+  of `cursor-core::ebgp` check single labels, announcements and the variable order on written-out
+  fabrics.
+- **The Clos refresh** (`tests/clos.rs`, and `cursor-scenarios/tests/clos.rs` for the generated
+  instance: names, counts, AS numbers, both end fabrics). On tiny fabrics the verdict of
+  `synthesize` is that of an exhaustive search; the orders of larger ones are walked. On six
+  refreshes `analyze` gives, per instance, the same violation (as BDD handles) as on the *IGP
+  twin* of the fabric, in which every session is a link of weight 1 and a rack's prefix is its
+  ToR; the two executors share only the label DAG. A fabric of two planes without new spines
+  shows the difference (section 11, "Against an IGP"): its eBGP-safe states are all IGP-safe, and
+  some order that is safe with the IGP passes a state that is not with eBGP.
 - **Golden cases.**
   - Fig. 3 (links R1-R2 5, R1-R3 20, R2-R3 17; `u1`: R1-R3 becomes 10; `u2`: R1-R2 becomes 1),
     destination R1: R2 has cost 1 under `u2` and 5 otherwise; R3 has cost 10 under `u1`, 18 under
@@ -2270,15 +2444,19 @@ Test-only. Contains the one place where configuration states are enumerated.
   cube limit one below the cover is the cube error with the same count.
 - **Concrete walk of larger orders** (`examples/walk.rs`, run by hand, not by the test suite):
   generates a scenario instance, runs `synthesize`, then builds each of the `n + 1`
-  configurations along the returned sequence concretely and checks every property instance in
-  it; `--reversed` walks the sequence backwards as a control. Each configuration is evaluated
+  configurations along the returned sequence concretely (Dijkstra and BiNode, or for
+  `clos-refresh` the eBGP reference above) and checks every property instance in it;
+  `--reversed` walks the sequence backwards as a control. Each configuration is evaluated
   from scratch, so this is for instances of some tens of thousands of updates. The README gives
   the runs that were made.
-- **Example instances** (`cursor-cli/tests/cli.rs`): the tool is run on the three files in
+- **Example instances** (`cursor-cli/tests/cli.rs`): the tool is run on the four files in
   `examples/`. `fig1.json` gives three rules and the two levels above. `triangle.json` (three
   routers, each update doubles one weight, waypoint R3 to R1 via R2) gives the levels `[c]`,
   `[a, b]`. `fig3.json`, the network of Fig. 3 with the waypoint R3 to R1 via R2, has that
-  waypoint violated in both end configurations and exits with code 3. The fallback is run on
+  waypoint violated in both end configurations and exits with code 3. `ebgp.json` (two leaves
+  whose uplinks move from an old spine to a new one of the same AS) gives four rules and the
+  levels `[add1, add2]`, `[rm1, rm2]`; the same file with two neighbours in one AS, a reserved AS
+  number, an iBGP session or a local preference is refused with exit code 1. The fallback is run on
   generated Abilene instances (`double-igp`): 5 flows, seed 0, exits with code 4 only with
   `--no-fallback` and is otherwise ordered by the decomposition; 20 flows, seed 1, gives an
   order and the `fallback` object with fixed counters (two components, both settled by the

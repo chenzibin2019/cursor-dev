@@ -26,7 +26,7 @@ reachability of every prefix is preserved):
 
 [Results](#results) has the tables for the other scenarios (among them `fm2mcrr-rehome`, which moves
 eBGP sessions during the same iBGP migration), for the fallback and for a data-center change (a
-hardware refresh of a Clos fabric under an ECMP redundancy requirement), and
+hardware refresh of a Clos fabric that routes with eBGP, under an ECMP redundancy requirement), and
 [Limits](#limits) says where the tool stops: IGP weight changes are the hard case, and a waypoint
 flow whose rules number in the hundreds of thousands is where it ends.
 
@@ -85,7 +85,7 @@ updates):
 | 2 | usage error |
 | 1 | anything else: unreadable input, invalid model, a budget exceeded (`--max-cubes`, `--max-nodes`, `--max-conflicts`) |
 
-`synth --igp-order first-use|boundary` sets the BDD variable order of the IGP runs (default `boundary`, computed before each run).
+`synth --igp-order first-use|boundary` sets the BDD variable order of the IGP and eBGP runs (default `boundary`, computed before each run).
 `synth --no-igp-refine` gives every run of an IGP task a variable for every update in its cost corridor; by default the update set is refined, round by round, to the updates on shortest paths from the run's sources (same rules as functions, usually far smaller BDDs on large inputs).
 `synth --cover-order same|weight` sets the variable order in which the cover of a violation is extracted (default `weight`: a large violation is rebuilt with its most influential updates on top when that keeps it small; same rules as functions, their number can differ).
 
@@ -945,11 +945,31 @@ Not one of the paper's scenarios; added to this repository as a realistic data-c
 refresh").
 
 **The fabric.** A three-tier Clos with 4 spine planes of 4 spines each. Every pod has 4 ToRs and
-4 fabric switches, one per plane; every ToR is linked to the 4 fabric switches of its pod, and
-the fabric switch of plane `p` to the 4 spines of plane `p`. All links have the same IGP weight,
-so ECMP spreads the traffic between two racks over every shortest path: 16 paths between racks in
-different pods (one per spine), 4 inside a pod (one per fabric switch). The size is the number of
-pods; the spines have one port per pod.
+4 fabric switches, one per plane; every ToR is cabled to the 4 fabric switches of its pod, and
+the fabric switch of plane `p` to the 4 spines of plane `p`. The size is the number of pods; the
+spines have one port per pod.
+
+**The routing.** eBGP is the only routing protocol, set up as
+[RFC 7938](https://www.rfc-editor.org/rfc/rfc7938.html), "Use of BGP for Routing in Large-Scale Data
+Centers", describes it: one single-hop eBGP session on every cable, no IGP and no iBGP. The AS
+numbers go by tier (section 5.2.1 of the RFC): one for all spines, one per pod for its fabric
+switches, one per ToR. They are private numbers of four octets
+([RFC 6996](https://www.rfc-editor.org/rfc/rfc6996.html)): the 1,023 private ones of two octets run
+out at 205 pods, unless ToRs share numbers and accept their own on a path (`allowas-in`).
+
+| Switches | AS number | Example |
+|---|---|---|
+| all spines | 4200000000 | |
+| the fabric switches of pod `q` | 4210000000 + `q` | 4210000012 in pod 12 |
+| ToR `i` of pod `q` | 4220000000 + 1000 `q` + `i` | 4220012003 for ToR 3 of pod 12 |
+
+The policy is as short: a ToR originates the prefix of its rack, nothing else is originated, no
+route is filtered or summarized, no attribute is set, and every switch forwards over all shortest
+AS paths (ECMP). The AS numbers take the place of filters. A switch drops a route that has its own
+number on the path, so a spine never uses a route that has passed another spine, nor a fabric
+switch one that has passed another fabric switch of its pod: every route goes up once and down once.
+The traffic between two racks is spread over all such paths: 16 between racks in different pods (one
+per spine), 4 inside a pod (one per fabric switch).
 
 **The change.** Old switches are replaced by new ones at two tiers and at different places:
 
@@ -958,11 +978,12 @@ pods; the spines have one port per pod.
   (alternating from pod to pod).
 
 Every port of the switches that stay is in use, so a new switch can only be cabled by moving the
-cables of the switch it replaces, one at a time. Each update moves one cable: it removes the link
-to the old switch and adds the link to the new one on the same port. A spine replacement is one
-`up-` move per pod (the fabric switch's uplink); a fabric switch replacement is 4 `dn-` moves (the
-spines' downlinks) and 4 `tor-` moves (the racks' uplinks). New switches start without links and
-old ones end without links, ready to be pulled.
+cables of the switch it replaces, one at a time. Each update moves one cable: it removes the
+session to the old switch and adds one to the new switch on the same port. A spine replacement is
+one `up-` move per pod (the fabric switch's uplink); a fabric switch replacement is 4 `dn-` moves
+(the spines' downlinks) and 4 `tor-` moves (the racks' uplinks). A new switch takes over the AS
+number of its tier, so its neighbours expect the same number as before. New switches start without
+sessions and old ones end without sessions, ready to be pulled.
 
 **The requirement.** Every pair of racks in different pods keeps at least 14 of its 16 ECMP paths
 at every step, and every pair in the same pod 3 of its 4: no more than half a plane of capacity
@@ -987,7 +1008,7 @@ configuration rebuilt and every rack pair counted):
 | As the generator lists the updates: spine moves, then per fabric switch its spine-side cables before its racks | after 131 updates: the third spine-side cable of pod 0 leaves its racks on the old switch with 1 path in plane 2, 13 in total |
 | Racks first ("re-home the racks, then move the spine side") | after 129 updates: the first rack on the new switch has no path through it, 12 in total |
 | Pod by pod, each pod's fabric switch done half and half | after 3 updates: pod 0 is ahead of every other pod on both new spines (2 paths lost), and its first spine-side cable costs a third |
-| The two tiers in parallel (two crews) | after 3 updates, 13 paths |
+| The two tiers in parallel (two crews, taking turns: one goes through the pods' spine moves, the other through the fabric switches, each half and half) | after 3 updates, 13 paths |
 | Every fabric switch at the same time, each half and half (one crew per pod) | after 17 updates: racks of pods 0 and 4 lose 2 and 1 paths, 13 in total |
 | Fabric switches one at a time, half and half, then the spines | safe |
 
@@ -1003,27 +1024,27 @@ The stringent rules of a fabric swap are cyclic: for a rack on the old switch "i
 the last of three spine-side moves", for a rack on the new switch "one of three spine-side moves
 before its move", and the stringent forms put the rack's move both before and after the same
 spine-side moves. The level-based synthesis therefore finds no order for any of these instances
-(`--no-fallback` stops with exit code 4, on 64 pods after 0.9 s), and every order below is found by
+(`--no-fallback` stops with exit code 4, on 64 pods after 0.5 s), and every order below is found by
 the exact search on the A-B rules, by its solver step. The tables were measured with the solver
 search, the default then (`scripts/clos.sh` passes `--fallback-search solver`); the learn search,
 the default now, is compared after them.
 
-| Pods | Switches (of which new) | Links | Updates | Rack pairs | Rules | Engine | Whole run | Peak memory |
+| Pods | Switches (of which new) | Sessions | Updates | Rack pairs | Rules | Engine | Whole run | Peak memory |
 |---|---|---|---|---|---|---|---|---|
-| 8 | 84 (4) | 256 | 32 | 496 | 952 | 13 ms | 19 ms | 48 MB |
-| 16 | 150 (6) | 512 | 64 | 2,016 | 5,216 | 41 ms | 49 ms | 72 MB |
-| 32 | 282 (10) | 1,024 | 128 | 8,128 | 23,680 | 200 ms | 208 ms | 142 MB |
-| 48 | 414 (14) | 1,536 | 192 | 18,336 | 55,392 | 579 ms | 592 ms | 198 MB |
-| 64 | 546 (18) | 2,048 | 256 | 32,640 | 100,352 | 1.08 s | 1.10 s | 260 MB |
-| 96 | 810 (26) | 3,072 | 384 | 73,536 | 230,016 | 3.65 s | 3.69 s | 427 MB |
-| 128 | 1,074 (34) | 4,096 | 512 | 130,816 | 412,672 | 6.62 s | 6.67 s | 685 MB |
-| 192 | 1,602 (50) | 6,144 | 768 | 294,528 | 936,960 | 25.5 s | 25.6 s | 1.53 GB |
-| 256 | 2,130 (66) | 8,192 | 1,024 | 523,776 | 1,673,216 | 60.0 s | 60.1 s | 2.01 GB |
+| 8 | 84 (4) | 256 | 32 | 496 | 952 | 8.0 ms | 11 ms | 38 MB |
+| 16 | 150 (6) | 512 | 64 | 2,016 | 5,216 | 32 ms | 36 ms | 88 MB |
+| 32 | 282 (10) | 1,024 | 128 | 8,128 | 23,680 | 116 ms | 122 ms | 115 MB |
+| 48 | 414 (14) | 1,536 | 192 | 18,336 | 55,392 | 296 ms | 304 ms | 155 MB |
+| 64 | 546 (18) | 2,048 | 256 | 32,640 | 100,352 | 558 ms | 570 ms | 262 MB |
+| 96 | 810 (26) | 3,072 | 384 | 73,536 | 230,016 | 1.79 s | 1.81 s | 438 MB |
+| 128 | 1,074 (34) | 4,096 | 512 | 130,816 | 412,672 | 2.80 s | 2.83 s | 706 MB |
+| 192 | 1,602 (50) | 6,144 | 768 | 294,528 | 936,960 | 10.3 s | 10.4 s | 1.64 GB |
+| 256 | 2,130 (66) | 8,192 | 1,024 | 523,776 | 1,673,216 | 25.9 s | 26.0 s | 2.10 GB |
 
 Best of three runs, 4 threads. Rack pairs are the property instances, one per pair of ToRs. At 256
-pods the engine spends 34.9 s on the symbolic execution and the covers (20.8 million cubes before
+pods the engine spends 4.9 s on the symbolic execution and the covers (20.8 million cubes before
 deduplication: the rack pairs of two pods without a fabric swap give the same rules), 4.4 s
-normalizing and 20.1 s in the exact search. The returned orders were walked concretely on 64, 128
+normalizing and 16.1 s in the exact search. The returned orders were walked concretely on 64, 128
 and 256 pods without a violation (Tests).
 
 With two spines replaced in each of planes 0 and 1 (`--spine-swaps 2`), the spine tier alone is no
@@ -1032,57 +1053,69 @@ rules grow by about a factor of three:
 
 | Pods | Updates | Rules | Engine | Whole run | Peak memory |
 |---|---|---|---|---|---|
-| 8 | 48 | 4,008 | 26 ms | 31 ms | 50 MB |
-| 16 | 96 | 18,464 | 99 ms | 106 ms | 110 MB |
-| 32 | 192 | 78,720 | 487 ms | 497 ms | 260 MB |
-| 48 | 288 | 180,768 | 1.31 s | 1.32 s | 422 MB |
-| 64 | 384 | 324,608 | 2.51 s | 2.53 s | 628 MB |
-| 96 | 576 | 737,664 | 7.44 s | 7.47 s | 1.24 GB |
-| 128 | 768 | 1,317,888 | 17.2 s | 17.3 s | 2.11 GB |
-| 192 | 1,152 | 2,979,840 | 63.3 s | 63.4 s | 4.49 GB |
+| 8 | 48 | 4,008 | 21 ms | 24 ms | 63 MB |
+| 16 | 96 | 18,464 | 79 ms | 84 ms | 103 MB |
+| 32 | 192 | 78,720 | 371 ms | 378 ms | 245 MB |
+| 48 | 288 | 180,768 | 902 ms | 911 ms | 382 MB |
+| 64 | 384 | 324,608 | 1.82 s | 1.83 s | 629 MB |
+| 96 | 576 | 737,664 | 5.34 s | 5.36 s | 1.16 GB |
+| 128 | 768 | 1,317,888 | 12.1 s | 12.1 s | 2.23 GB |
+| 192 | 1,152 | 2,979,840 | 38.9 s | 39.0 s | 4.49 GB |
 
 The row of 192 pods is a single run. Each tier alone, on 64 pods: the default spine replacements
 give no rule at all (two pods differ in at most two spine positions, which the slack absorbs); two
 spines per plane give 64,512 rules, which the greedy step of the exact search settles (engine
-0.75 s); the fabric swaps alone give 37,376 rules and need its solver (engine 0.60 s).
+0.32 s); the fabric swaps alone give 37,376 rules and need its solver (engine 0.19 s).
 
 **Under the learn search, the default now.** The learn search gives the same verdicts here, but
 a fabric swap needs more dead ends than its budget: from 32 pods on it reaches 1,000 dead ends in
 every cell and hands the component to the solver, which then finds the order. The fallback's time
-under both searches (`--summary`, single runs, 4 threads), with the dead ends of the learn search;
+under both searches (`--summary`, one run each, 4 threads), with the dead ends of the learn search;
 `SEARCH=learn scripts/clos.sh` prints the tables above under the learn search:
 
 | Pods | Solver search | Learn search | Dead ends | `--spine-swaps 2`: solver search | Learn search | Dead ends |
 |---|---|---|---|---|---|---|
-| 8 | 0.59 ms | 0.32 ms | 4 | 3.1 ms | 4.5 ms | 80 |
-| 16 | 5.1 ms | 7.0 ms | 112 | 8.4 ms | 20.8 ms | 210 |
-| 32 | 15 ms | 105 ms | 1,000, then the solver | 58 ms | 166 ms | 1,000, then the solver |
-| 48 | 61 ms | 142 ms | 1,000, then the solver | 177 ms | 399 ms | 1,000, then the solver |
-| 64 | 130 ms | 302 ms | 1,000, then the solver | 513 ms | 972 ms | 1,000, then the solver |
-| 96 | 620 ms | 738 ms | 1,000, then the solver | 1.59 s | 2.45 s | 1,000, then the solver |
-| 128 | 0.88 s | 1.39 s | 1,000, then the solver | 8.93 s | 9.44 s | 1,000, then the solver |
-| 192 | 9.33 s | 8.24 s | 1,000, then the solver | 29.1 s | 41.9 s | 1,000, then the solver |
-| 256 | 20.4 s | 17.5 s | 1,000, then the solver | | | |
+| 8 | 0.49 ms | 0.32 ms | 4 | 3.0 ms | 4.6 ms | 80 |
+| 16 | 4.5 ms | 6.3 ms | 112 | 7.9 ms | 21 ms | 210 |
+| 32 | 15 ms | 100 ms | 1,000, then the solver | 56 ms | 168 ms | 1,000, then the solver |
+| 48 | 53 ms | 126 ms | 1,000, then the solver | 175 ms | 388 ms | 1,000, then the solver |
+| 64 | 117 ms | 253 ms | 1,000, then the solver | 450 ms | 865 ms | 1,000, then the solver |
+| 96 | 603 ms | 727 ms | 1,000, then the solver | 2.04 s | 3.80 s | 1,000, then the solver |
+| 128 | 0.85 s | 1.42 s | 1,000, then the solver | 6.37 s | 8.14 s | 1,000, then the solver |
+| 192 | 5.49 s | 6.49 s | 1,000, then the solver | 24.4 s | 33.1 s | 1,000, then the solver |
+| 256 | 16.1 s | 16.7 s | 1,000, then the solver | | | |
 
-The learn search is slower on 14 of the 17 cells, and the engine time changes by about as much as
-the fallback's: on 64 pods 1.22 s against 1.03 s, on 192 pods with two spines per plane 70.5 s
-against 57.2 s. On 192 and 256 pods with one spine per plane its fallback is the shorter one, in
-these single runs. The solver search needs 133 rounds and 23 conflicts on 64 pods. The fabric
-swaps alone hand over as well (64 pods, `--spine-swaps 0`: 0.22 s against 0.06 s), and two spines
-per plane alone are settled by the first greedy order under either search. The orders of the two
-searches differ (113 and 121 levels on 64 pods), and each is checked against every rule; the
-learn search's order on 64 pods was also walked concretely (`walk`, 257 configurations, 8.4
-million property checks) without a violation.
+The learn search is slower on 16 of the 17 cells, and the engine time changes by about as much as
+the fallback's: on 64 pods 0.72 s against 0.61 s, on 192 pods with two spines per plane 47.2 s
+against 38.9 s. The solver search needs 133 rounds and 23 conflicts on 64 pods. The fabric swaps
+alone hand over as well (64 pods, `--spine-swaps 0`: 0.15 s against 0.06 s), and two spines per
+plane alone are settled by the first greedy order under either search. The orders of the two
+searches differ (113 and 121 levels on 64 pods). Each is checked against every rule, and both
+orders on 64 pods were also walked concretely (`walk`, 257 configurations and 8.4 million property
+checks each) without a violation.
+
+**Against an IGP.** The first version of this scenario ran an IGP with equal link weights on the
+same fabric, and gave the same rules in the same order: compared rule by rule at 8, 16, 32, 48, 64
+and 128 pods, and with two spines per plane at 8 and 64. In all of these every pair of racks keeps,
+at every step, a path that loop detection accepts, and those paths are the shortest ones, which the
+IGP uses too. The symbolic execution is cheaper with eBGP. On the same machine the engine took
+0.98 s with the IGP at 64 pods, 6.98 s at 128 and 67.9 s at 256 (one run), of which the symbolic
+execution and the covers were 0.61 s, 4.97 s and 42.8 s, against 0.20 s, 0.86 s and 4.9 s now. The
+two protocols part ways in a refresh that can take all these paths from a pair of racks, for example
+on a fabric with two planes where only fabric switches are replaced (`clos:3:2:2:2
+--spine-planes 0 --fabric-every 1 --min-paths 1`): an IGP then goes down and up again through a
+third pod, eBGP cuts the racks off, and more configurations are unsafe (8 rules with the IGP, 32
+with eBGP; docs/design.md, section 11).
 
 What the scenario leaves out, by choice: fabric swaps only in planes without spine replacements.
 In a plane with both, the cable between an old fabric switch and the retired spine becomes one
 between two new switches, and a pod in the middle of its fabric swap must agree with every other
 pod on which of the two spines it uses. With the default requirement a hand-built instance of that
-layout on 16 pods had a safe order with two swapped pods in the plane, and none with three: the
-exact search proved it in 0.8 s. With spare ports (`--free-ports`, every move split into adding the
-new link and removing the old one) the stringent rules are acyclic and the level-based synthesis
-gives two levels (every addition, then every removal), but a rack pair with both cables of a move
-counts extra paths, and the covers grow too fast: 1.58 million rules and 13 s at 8 pods with
+layout on 16 pods has a safe order with two swapped pods in the plane, and none with three, which
+the exact search proves in 0.14 s. With spare ports (`--free-ports`, every move split into adding
+the new session and removing the old one) the stringent rules are acyclic and the level-based
+synthesis gives two levels (every addition, then every removal), but a rack pair with both cables of
+a move counts extra paths, and the covers grow too fast: 1.58 million rules and 11 s at 8 pods with
 `--max-cubes` raised; at 16 pods a violation exceeds the default limit of 100,000 cubes.
 
 ### What the main techniques bought
@@ -1102,6 +1135,7 @@ otherwise the code before the change.
 | | 450 routers | 3.82 s; 6,483 labels; peak 5.6 million nodes | 30 ms; no labels; peak 5,043 nodes |
 | Variables of an IGP run allocated before it starts (`--igp-order first-use`) | `double-igp`, `ba:100:3`, 5 flows, seed 0 | 12.8 s; peak 13.8 million nodes | 0.31 s; peak 0.34 million nodes |
 | Update set of an IGP run refined round by round (`--no-igp-refine`) | the same input | 2.73 s; peak 5.0 million nodes | 0.31 s; peak 0.34 million nodes |
+| Variables of an eBGP run allocated before it starts (`--igp-order first-use`) | `clos-refresh`, 64 pods, solver search | 1.06 s; 336,384 rules | 0.62 s; 100,352 rules |
 | Cover extraction in the weight order (`--cover-order same`) | `double-igp`, `ba:100:3`, 20 flows, seed 0 | 5.89 s | 2.91 s |
 | Covers of small violations on truth tables (`--no-small-covers`): symbolic phase; engine | `fm2msrr`, 1,000 routers, one thread | 137 ms; 240 ms | 70 ms; 178 ms |
 | | the same, 4 threads | 38 ms; 142 ms | 22 ms; 119 ms |
@@ -1118,10 +1152,11 @@ measured when each change was made (the lookup-table row is the best of five run
 with the standard library's tables). The block-cut rows therefore show the tool of that time on
 both sides; the stress table of "IGP scenarios" has today's numbers for the same inputs. Everything
 else is the final code, both sides of a row in the same pass: the truth-table rows and the
-allocator rows are the best of seven runs taken in turns, every other row is a single run. The
-table of "IGP scenarios" has four more inputs for the three IGP switches. The orders with and
-without skipping are both safe; the rule sets can differ, because a skipped instance contributes
-no rules of its own.
+allocator rows are the best of seven runs taken in turns, the eBGP row is the best of three, every
+other row is a single run. The table of "IGP scenarios" has four more inputs for the three IGP
+switches. The orders with and without skipping are both safe; the rule sets can differ, because a
+skipped instance contributes no rules of its own. The two rule sets of the eBGP row describe the
+same unsafe configurations with different covers.
 
 ## Limits
 
@@ -1198,13 +1233,17 @@ no rules of its own.
 
   The rules are those of the plain reachability property in every row; only the cost differs.
 
-- **The BGP model is BiNode.** A router always prefers its own eBGP-learned route, and a reflector a
-  client-learned one, whatever the local preference of a route learned from elsewhere. MED is
+- **The iBGP model is BiNode.** A router always prefers its own eBGP-learned route, and a reflector
+  a client-learned one, whatever the local preference of a route learned from elsewhere. MED is
   compared across all neighbours. A session exists whenever it is configured. The customer, peer and
   provider split of the paper's multi-AS case is not built.
-- **Forwarding** follows Eq. 9 (the egress the source selects, then the IGP path to it). There is no
-  hop-by-hop model, so no forwarding loops or deflections between routers that select different
-  egresses.
+- **eBGP between the routers of an instance** is modelled for networks that route with nothing else,
+  such as the Clos fabric. Routes are ranked by the length of the AS path alone: no local
+  preference, origin, MED, route filters, communities or `allowas-in`. An instance that asks for
+  prefixes and has both eBGP and iBGP sessions is refused.
+- **Forwarding** under iBGP follows Eq. 9 (the egress the source selects, then the IGP path to it).
+  There is no hop-by-hop model of it, so no forwarding loops or deflections between routers that
+  select different egresses.
 - **Converged states only.** Updates are atomic and the network converges between two updates. Every
   configuration element may be touched by at most one update.
 - **Input** is this repository's JSON model. There is no parser for vendor configurations, and
@@ -1225,7 +1264,7 @@ no rules of its own.
 | Label-setting symbolic Dijkstra | the Bellman-Ford fixpoint of Alg. 3 | every (router, cost) pair is handled once and is final; the run stops when the routers asked about are settled |
 | Bounds from concrete shortest paths (all-smallest and all-largest weights) | relaxing every link in every state | pushes that cannot be a shortest path in any state are skipped; a run is confined to the corridor between its sources and the destination |
 | Block-cut tree of the topology | running on the whole graph | an IGP run only sees the biconnected components between source and destination; many waypoint instances are decided without any run |
-| Variables of an IGP run towards given sources allocated before it starts, in the order of a sweep across its corridor from the destination | variables in the order the run first meets them | the updates of links that are close in the graph are close in the BDD order, so the guards of the distance labels stay smaller (Results, "IGP scenarios"); runs without sources, where several destinations share one manager, keep the first-use order |
+| Variables of an IGP or eBGP run towards given sources allocated before it starts, in the order of a sweep across its corridor from the destination | variables in the order the run first meets them | the updates of links that are close in the graph are close in the BDD order, so the guards of the distance labels stay smaller (Results, "IGP scenarios"), and the covers of an eBGP fabric have fewer cubes; runs without sources, where several destinations share one manager, keep the first-use order |
 | Update set of an IGP run refined round by round | a variable for every update in the corridor | a run only has variables for the updates on shortest paths from its sources in some state; the others are fixed at their smallest weight, and a final round that needs no further update proves the result exact |
 | Cover extraction in a manager of its own, in the order of decreasing variable weight when that keeps the violation small | extraction in the run's manager and order | the node budget holds during the extraction, and the cover of a large violation takes seconds where the run's order can take minutes |
 | Covers of violations over at most six updates computed on 64-bit truth tables | the recursion over BDD nodes with its tables | no node is made and no table is touched; in the BGP scenarios the violations are this small (all 99,397 of them at 500,234 updates) |
@@ -1234,6 +1273,7 @@ no rules of its own.
 | Prefix classes and collapsed mode | one propagation per prefix, full selection everywhere | prefixes with identical announcements are computed once; when only "has a route" matters, one guard per router |
 | Tiered BGP selection | IGP cost for every comparison | steps 1 to 6 of the ranking are plain numbers; the symbolic IGP is consulted only between equally ranked routes with different egress routers |
 | Visiting order that keeps related variables adjacent | breadth-first topological order | smaller BDDs for the route guards (Results, "What the main techniques bought") |
+| Routes of an eBGP fabric settled by AS-path length, carrying only the AS numbers that several routers have | rounds of the path-vector protocol with whole AS paths | every (router, path length) pair is handled once and is final; routes that differ only in numbers that cannot matter for loop detection are one route |
 | One arena per task, reset between tasks; variables numbered on first use, newest on top | a global manager with reference counts and garbage collection | no bookkeeping per operation; a task that touches 40 of 100,000 updates works in a 40-variable space; tasks run in parallel without sharing |
 | Prime irredundant covers, deduplication, subsumption | raw DNF | fewer and shorter clauses, so weaker stringent rules and fewer avoidable cycles |
 | Skipping instances that are already covered | computing every violation | a waypoint instance whose relaxed violation is implied by the rules of other instances needs no IGP analysis |
@@ -1246,9 +1286,9 @@ no rules of its own.
 
 ## Input
 
-An instance is one JSON object. Routers and links form the IGP; `ibgp` sessions and `external`
-routes form BGP; an update is a named bundle of deltas; properties name what must hold in every
-intermediate configuration.
+An instance is one JSON object. Routers and links form the IGP; `ibgp` or `ebgp` sessions and
+`external` routes form BGP; an update is a named bundle of deltas; properties name what must hold in
+every intermediate configuration.
 
 ```json
 {
@@ -1262,12 +1302,41 @@ intermediate configuration.
 ```
 
 - `"kind": "client"` means `b` is a route-reflector client of `a`.
+- `external` holds the routes that enter the network at a router: a prefix it originates, or one it
+  learned over eBGP from outside.
 - Deltas: `set_weight`, `add_link`, `remove_link`, `add_session`, `remove_session`, `set_session`,
-  `add_external`, `remove_external`, `set_external`.
+  `add_ebgp`, `remove_ebgp`, `add_external`, `remove_external`, `set_external`.
 - Properties: `reachability {src, dst | prefix}`, `waypoint {src, dst | prefix, via}`, `multipath
   {src, dst | prefix, min_paths}`; `"*"` stands for every router or every prefix.
 - Every configuration element may be touched by at most one update, updates are atomic, and the
   network is assumed to converge between two updates.
+
+A fabric that runs eBGP between its own routers gives each of them an AS number and lists the
+sessions in `ebgp`. A session runs over a cable of its own, so `links`, the links of the IGP, is
+empty. `examples/ebgp.json` moves the uplinks of two leaves from an old spine to a new one, which
+has the same AS number:
+
+```json
+{
+  "routers": ["old", "new", "leaf1", "leaf2"],
+  "asns": [
+    {"router": "old", "asn": 65000}, {"router": "new", "asn": 65000},
+    {"router": "leaf1", "asn": 65001}, {"router": "leaf2", "asn": 65002}
+  ],
+  "links": [],
+  "ebgp": [{"a": "leaf1", "b": "old"}, {"a": "leaf2", "b": "old"}],
+  "external": [{"router": "leaf2", "prefix": "rack2"}],
+  "updates": [
+    {"id": "rm1", "deltas": [{"remove_ebgp": {"a": "leaf1", "b": "old"}}]},
+    {"id": "rm2", "deltas": [{"remove_ebgp": {"a": "leaf2", "b": "old"}}]},
+    {"id": "add1", "deltas": [{"add_ebgp": {"a": "leaf1", "b": "new"}}]},
+    {"id": "add2", "deltas": [{"add_ebgp": {"a": "leaf2", "b": "new"}}]}
+  ],
+  "properties": [{"reachability": {"src": "leaf1", "prefix": "rack2"}}]
+}
+```
+
+`cursor synth` answers with two levels: both `add` updates, then both `rm` updates.
 
 `docs/design.md`, section 4, has the full format and the validation rules.
 
@@ -1284,7 +1353,7 @@ one data-center change of this repository (`clos-refresh`, Results):
 | `double-igp` / `halve-igp` | IGP weights | all doubled / all halved; waypoint properties |
 | `acquisition` / `split` | two networks | merged into one cluster (and back) |
 | `fm2mcrr-rehome` | full iBGP mesh; eBGP sessions at the egress routers | several clusters, and every egress router's eBGP session moved to a router of its cluster (Results, "iBGP and eBGP changes together") |
-| `clos-refresh` | a three-tier Clos fabric (`--topology clos:<pods>`) | new spines and fabric switches in place of old ones, one cable move per update; ECMP path counts between racks |
+| `clos-refresh` | a three-tier Clos fabric with eBGP on every cable (`--topology clos:<pods>`) | new spines and fabric switches in place of old ones, one cable move per update; ECMP path counts between racks |
 
 Topologies: `abilene` (built in), `ring:<n>`, `grid:<w>x<h>`, `ba:<n>:<m>` (Barabasi-Albert, a
 power-law degree distribution as in the paper's synthesized networks) and `gml:<path>` for a
@@ -1309,11 +1378,16 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
   learned over eBGP or from clients; route reflection; the ranking is client- or eBGP-learned first,
   then local preference, AS-path length, origin, MED, eBGP over iBGP, IGP cost to the egress, egress
   id. A route is usable only where its egress is reachable in the IGP.
-- **External destinations** follow Eq. 9: the egress the source selects, then the IGP path to it. A
-  waypoint towards a prefix is violated where some shortest path to the selected egress misses the
-  waypoint. With `--egress-waypoints`, a waypoint at a router that announces the prefix means "the
-  source selects that router as egress" instead. That is the stronger property, and the path to the
-  egress is then not examined.
+- **eBGP fabrics.** With eBGP sessions between the routers of the instance, a prefix is routed hop
+  by hop instead: a router prepends its AS number to what it announces, drops a route that has its
+  own number on the path, prefers the shortest AS path, forwards over all routes of that length
+  (`--no-ecmp`: over the first) and announces the first of them, that of the lowest router id. No
+  IGP is involved.
+- **External destinations** under iBGP follow Eq. 9: the egress the source selects, then the IGP
+  path to it. A waypoint towards a prefix is violated where some shortest path to the selected
+  egress misses the waypoint. With `--egress-waypoints`, a waypoint at a router that announces the
+  prefix means "the source selects that router as egress" instead. That is the stronger property,
+  and the path to the egress is then not examined.
 - **Rules.** A violation cube with positive literals P and negative literals N gives the A-B rule
   "one update of N before the last update of P" (Eq. 11) and the stringent rule "every update of N
   before every update of P". Levels come from the stringent rules.
@@ -1370,7 +1444,9 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
   messages.
 - `clos-refresh`, a data-center change (Results), is not in the plan or the paper. It builds its
   own Clos fabric and lives next to the nine scenarios, outside `Scenario::ALL`; the `walk`
-  example takes it and can walk an order from a file (`--order`).
+  example takes it and can walk an order from a file (`--order`). For its fabric the model has AS
+  numbers and eBGP sessions between the routers of an instance, and the engine a symbolic
+  path-vector run (`cursor-core::ebgp`).
 - The plan's scope left out an exact search for cyclic stringent rules. It was added afterwards as
   the paper's fallback on the A-B rules, with a built-in solver in place of an SMT solver (Results,
   "The fallback on the A-B rules"). The learn search, which needs no solver, came later and is now
@@ -1382,7 +1458,7 @@ point to always be chosen"; `--waypoints-only` then drops the reachability prope
 ./ci.sh
 ```
 
-runs formatting, lints and `cargo test --workspace --release` (222 tests). GitHub Actions runs the
+runs formatting, lints and `cargo test --workspace --release` (259 tests). GitHub Actions runs the
 same script on every push to `main` and on every pull request (`.github/workflows/ci.yml`, Rust
 1.97.0). The layers:
 
@@ -1394,14 +1470,16 @@ same script on every push to `main` and on every pull request (`.github/workflow
    over 1 to 9 updates are the same with and without them.
 2. **Symbolic against symbolic**: the IGP executor against a literal transcription of Alg. 1 to 3,
    the BGP executor against a pull-form evaluation of Eq. 6, in one BDD manager so that equal
-   functions are equal handles.
+   functions are equal handles. On fabrics where both have to agree, the eBGP executor against
+   the IGP executor.
 3. **Golden cases from the paper**: Fig. 3 (distances per state) and Fig. 1 with Table I (violation
    sets, the three rules, the two levels).
 4. **Brute force on tiny instances** (at most 10 updates): all 2^n configurations are built
    concretely and compared with the symbolic result, on several thousand random networks per test.
-   This is the only place where all configuration states are enumerated. Every concrete evaluation
-   (this layer, the walks of layer 6 and the example below) lives in `cursor-testkit`, which the
-   tool does not link.
+   For eBGP sessions the protocol is played out in rounds, with whole AS paths, until nothing
+   changes. This is the only place where all configuration states are enumerated. Every concrete
+   evaluation (this layer, the walks of layer 6 and the example below) lives in `cursor-testkit`,
+   which the tool does not link.
 5. **Rules**: for up to 7 updates every permutation is checked against the definition of the A-B
    rules, of normalization and of the stringent levels.
 6. **Scenario instances**: every scenario on small topologies; each returned order is walked and
@@ -1430,16 +1508,18 @@ same script on every push to `main` and on every pull request (`.github/workflow
    variable order of the runs and of the extraction the synthesis ends the same way, and every
    order found is walked concretely. A run without sources allocates its variables on first use
    under either setting.
-10. **The Clos refresh**: counts, names and both end fabrics of generated instances; on 25 tiny
-    fabrics (at most 16 updates, requirements around the default) the verdict, order or no order,
-    is compared with the exhaustive search; larger ones are walked concretely and must need the
-    exact search; the order in which the generator lists the updates is unsafe. End to end, the
-    binary finds an order at 8 pods, reports none with one more required path, and rejects the Clos
-    flags on other scenarios.
+10. **The Clos refresh**: counts, names, AS numbers and both end fabrics of generated instances; on
+    25 tiny fabrics (at most 16 updates, requirements around the default) the verdict, order or no
+    order, is compared with the exhaustive search; larger ones are walked concretely and must need
+    the exact search; the order in which the generator lists the updates is unsafe. On six
+    refreshes every rack pair has the violation that it has with an IGP of equal link weights; on
+    a fabric where the two protocols must differ, they do. End to end, the binary finds an order at
+    8 pods, reports none with one more required path, and rejects the Clos flags on other scenarios.
 
 Beyond the test suite, the test kit has an example that checks the order of a larger instance end to
 end. It generates the instance, synthesizes, then builds each of the n + 1 configurations along the
-returned order concretely (plain Dijkstra, plain BiNode) and checks every property in it:
+returned order concretely (plain Dijkstra, plain BiNode, for `clos-refresh` plain eBGP) and checks
+every property in it:
 
 ```bash
 cargo run -p cursor-testkit --release --example walk -- fm2msrr ba:100:3
@@ -1454,7 +1534,7 @@ cargo run -p cursor-testkit --release --example walk -- fm2msrr ba:100:3
 | `fm2mcrr-rehome` on `ba:100:3` (4,960 updates) | 4,961 | 4,961,000 | 0 |
 | control: `fm2msrr` on `ba:100:3` with the order walked backwards (`--reversed`) | 5,107 | 5,107,000 | 2,244,845 |
 | `clos-refresh` on `clos:64`, `clos:128` and `clos:256`; with `--spine-swaps 2` on `clos:64` and `clos:128`; a hand-written safe order on `clos:64` (fabric switches one at a time, half and half, then the spines) | 3,206 | 733,919,872 | 0 |
-| control: five hand-written operator orders on `clos:64` (Results, "A data-center change") | 1,285 | 41,942,400 | 357,824 |
+| control: five hand-written operator orders on `clos:64` (Results, "A data-center change") | 1,285 | 41,942,400 | 384,448 |
 
 In total 23 orders, 82,097 configurations and 869,988,498 property checks without a violation. This
 is test code: it walks one order, and the tool does not link it. Every configuration is evaluated
@@ -1706,7 +1786,7 @@ crates/
   cursor-model/      JSON spec, lowered model with guarded facts, validation
   cursor-rules/      clause database, normalization, stringent levels, sequence check; the fallback:
                      exact search on the A-B rules (SAT core, acyclicity theory), SMT-LIB export
-  cursor-core/       symbolic execution: sym, igp, blocks, fwd, bgp, pipeline
+  cursor-core/       symbolic execution: sym, igp, blocks, fwd, bgp, ebgp, pipeline
   cursor-scenarios/  topologies, the nine scenario generators, fm2mcrr-rehome and the Clos refresh
                      (clos.rs)
   cursor-cli/        the `cursor` binary: gen, synth

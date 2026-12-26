@@ -14,8 +14,8 @@
 //! - **Policy**: a ToR originates the prefix of its rack ([`rack_prefix`]) and nothing else is
 //!   originated. Every switch announces its best route to all its neighbours, without a filter,
 //!   and forwards over all shortest AS paths (ECMP). The AS numbers do the rest: a spine drops a
-//!   route that has passed another spine, and a fabric switch one that has passed its own pod,
-//!   so no route goes down and up again.
+//!   route that has passed another spine, and a fabric switch one that has passed another fabric
+//!   switch of its pod, so no route goes down and up again.
 //!
 //! Traffic between two racks is then spread over every path that goes up once and down once:
 //! `planes * spines` paths between racks in different pods, `planes` inside a pod.
