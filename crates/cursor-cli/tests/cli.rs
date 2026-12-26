@@ -44,25 +44,6 @@ const HAND_WRITTEN: &str = r#"{
   "properties": [{"waypoint": {"src": "R3", "dst": "R1", "via": "R2"}}]
 }"#;
 
-/// Two leaves below two spines of one AS; the uplinks move from the old spine to the new one.
-const HAND_WRITTEN_EBGP: &str = r#"{
-  "routers": ["old", "new", "leaf1", "leaf2"],
-  "asns": [
-    {"router": "old", "asn": 65000}, {"router": "new", "asn": 65000},
-    {"router": "leaf1", "asn": 65001}, {"router": "leaf2", "asn": 65002}
-  ],
-  "links": [],
-  "ebgp": [{"a": "leaf1", "b": "old"}, {"a": "leaf2", "b": "old"}],
-  "external": [{"router": "leaf2", "prefix": "rack2"}],
-  "updates": [
-    {"id": "rm1", "deltas": [{"remove_ebgp": {"a": "leaf1", "b": "old"}}]},
-    {"id": "rm2", "deltas": [{"remove_ebgp": {"a": "leaf2", "b": "old"}}]},
-    {"id": "add1", "deltas": [{"add_ebgp": {"a": "leaf1", "b": "new"}}]},
-    {"id": "add2", "deltas": [{"add_ebgp": {"a": "leaf2", "b": "new"}}]}
-  ],
-  "properties": [{"reachability": {"src": "leaf1", "prefix": "rack2"}}]
-}"#;
-
 struct Run {
     code: i32,
     stdout: String,
@@ -248,49 +229,6 @@ fn hand_written_instance() {
                            "property": "waypoint R3 -> R1 via R2"})
     };
     assert_eq!(out["rule_list"], Value::Array(vec![rule("a"), rule("b")]));
-}
-
-#[test]
-fn hand_written_ebgp_instance() {
-    let synth = |text: &str| run_with(&["synth", "-", "--rules"], Some(text.as_bytes()));
-    let r = synth(HAND_WRITTEN_EBGP);
-    assert_eq!(r.code, 0, "{}", r.stderr);
-    let out: Value = serde_json::from_str(&r.stdout).unwrap();
-    assert_eq!(
-        out["levels"],
-        serde_json::json!([["add1", "add2"], ["rm1", "rm2"]])
-    );
-    let rule = |a: &str, b: &str| {
-        serde_json::json!({"one_of": [a], "before_last_of": [b],
-                           "property": "reachability leaf1 -> prefix rack2"})
-    };
-    let rules = [
-        rule("add1", "rm1"),
-        rule("add2", "rm1"),
-        rule("add1", "rm2"),
-        rule("add2", "rm2"),
-    ];
-    let have = out["rule_list"].as_array().unwrap();
-    assert_eq!(have.len(), rules.len(), "{have:?}");
-    assert!(rules.iter().all(|r| have.contains(r)), "{have:?}");
-
-    // What the model has no meaning for is refused with the names.
-    let bad = |from: &str, to: &str, needles: &[&str]| {
-        assert_eq!(HAND_WRITTEN_EBGP.matches(from).count(), 1, "{from}");
-        assert_failure(&synth(&HAND_WRITTEN_EBGP.replace(from, to)), needles);
-    };
-    bad("65002", "65000", &["leaf2", "old", "65000"]);
-    bad("65001", "65535", &["leaf1", "65535"]);
-    bad(
-        r#""external""#,
-        r#""ibgp": [{"a": "old", "b": "new", "kind": "peer"}], "external""#,
-        &["unsupported", "iBGP", "old", "new"],
-    );
-    bad(
-        r#""prefix": "rack2"}],"#,
-        r#""prefix": "rack2", "local_pref": 200}],"#,
-        &["unsupported", "local_pref", "rack2", "leaf2"],
-    );
 }
 
 #[test]
@@ -666,6 +604,52 @@ fn examples() {
         ),
         "{}",
         r.stderr
+    );
+}
+
+/// `examples/ebgp.json` (two leaves whose uplinks move from an old spine to a new one of the same
+/// AS) gives its documented rules, and instances next to it that have no meaning are refused.
+#[test]
+fn ebgp_example() {
+    let text = std::fs::read_to_string(example("ebgp.json")).unwrap();
+    let synth = |text: &str| run_with(&["synth", "-", "--rules"], Some(text.as_bytes()));
+    let r = synth(&text);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(
+        out["levels"],
+        serde_json::json!([["add1", "add2"], ["rm1", "rm2"]])
+    );
+    let rule = |a: &str, b: &str| {
+        serde_json::json!({"one_of": [a], "before_last_of": [b],
+                           "property": "reachability leaf1 -> prefix rack2"})
+    };
+    let rules = [
+        rule("add1", "rm1"),
+        rule("add2", "rm1"),
+        rule("add1", "rm2"),
+        rule("add2", "rm2"),
+    ];
+    let have = out["rule_list"].as_array().unwrap();
+    assert_eq!(have.len(), rules.len(), "{have:?}");
+    assert!(rules.iter().all(|r| have.contains(r)), "{have:?}");
+
+    // What the model has no meaning for is refused with the names.
+    let bad = |from: &str, to: &str, needles: &[&str]| {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        assert_failure(&synth(&text.replace(from, to)), needles);
+    };
+    bad("65002", "65000", &["leaf2", "old", "65000"]);
+    bad("65001", "65535", &["leaf1", "65535"]);
+    bad(
+        r#""external""#,
+        r#""ibgp": [{"a": "old", "b": "new", "kind": "peer"}], "external""#,
+        &["unsupported", "iBGP", "old", "new"],
+    );
+    bad(
+        r#""prefix": "rack2"}],"#,
+        r#""prefix": "rack2", "local_pref": 200}],"#,
+        &["unsupported", "local_pref", "rack2", "leaf2"],
     );
 }
 
