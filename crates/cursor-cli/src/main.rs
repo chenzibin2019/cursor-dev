@@ -55,8 +55,9 @@ Exit codes:
                   Given an initial configuration, a set of updates leading to a target \
                   configuration and safety properties, `cursor synth` finds an order of the \
                   updates in which every intermediate configuration satisfies the properties. \
-                  `cursor gen` builds evaluation instances from the paper's nine scenarios \
-                  and from fm2mcrr-rehome, which also moves eBGP sessions.",
+                  `cursor gen` builds evaluation instances from the paper's nine scenarios, \
+                  from fm2mcrr-rehome, which also moves eBGP sessions, and from clos-refresh, \
+                  a hardware refresh of a data-center fabric that routes with eBGP.",
     after_help = EXIT_CODES
 )]
 struct Cli {

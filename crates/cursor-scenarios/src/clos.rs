@@ -2,10 +2,23 @@
 //! requirement (design.md, section 11, "The Clos refresh").
 //!
 //! The fabric has `planes` spine planes of `spines` spine switches each, and `pods` pods. A pod
-//! has `tors` top-of-rack switches and one fabric switch per plane; every ToR is linked to every
-//! fabric switch of its pod, and the fabric switch of plane `p` to every spine of plane `p`. All
-//! links have the same IGP weight, so traffic between two racks is spread over every shortest
-//! path (ECMP): `planes * spines` paths between racks in different pods, `planes` inside a pod.
+//! has `tors` top-of-rack switches and one fabric switch per plane; every ToR is cabled to every
+//! fabric switch of its pod, and the fabric switch of plane `p` to every spine of plane `p`.
+//!
+//! eBGP is the only routing protocol, set up as RFC 7938 describes it for data centers with a
+//! Clos fabric:
+//!
+//! - **Sessions**: one single-hop eBGP session on every cable; no IGP and no iBGP.
+//! - **AS numbers** (four-octet private ones, RFC 6996): one for all spines ([`SPINE_ASN`]), one
+//!   per pod for its fabric switches ([`fabric_asn`]) and one per ToR ([`tor_asn`]).
+//! - **Policy**: a ToR originates the prefix of its rack ([`rack_prefix`]) and nothing else is
+//!   originated. Every switch announces its best route to all its neighbours, without a filter,
+//!   and forwards over all shortest AS paths (ECMP). The AS numbers do the rest: a spine drops a
+//!   route that has passed another spine, and a fabric switch one that has passed its own pod,
+//!   so no route goes down and up again.
+//!
+//! Traffic between two racks is then spread over every path that goes up once and down once:
+//! `planes * spines` paths between racks in different pods, `planes` inside a pod.
 //!
 //! The refresh replaces switches at two tiers:
 //!
@@ -16,17 +29,19 @@
 //!
 //! Every port of the old switches is in use, and the switch that stays at the other end of a
 //! cable keeps its port count, so a new switch is wired by moving cables from the switch it
-//! replaces, one port at a time. Each move is one update: it removes the link to the old switch
-//! and adds the link to the new one on the same port. New switches start without links and old
-//! switches end without links. With `free_ports` every move is instead two updates, one adding
-//! the new link and one removing the old link, for fabrics whose switches have spare ports.
+//! replaces, one port at a time. Each move is one update: it removes the session to the old
+//! switch and adds the session to the new one on the same port. A new switch has the AS number of
+//! the switch it replaces, so the neighbour that stays keeps its configuration. New switches
+//! start without sessions and old switches end without sessions. With `free_ports` every move is
+//! instead two updates, one adding the new session and one removing the old session, for fabrics
+//! whose switches have spare ports.
 //!
-//! The properties ask every pair of ToRs to keep at least `min_paths` equal-cost paths when they
+//! The properties ask every pair of racks to keep at least `min_paths` equal-cost paths when they
 //! are in different pods, and `planes - 1` when they are in the same pod.
 
 use std::fmt;
 
-use cursor_model::spec::{Delta, Dst, LinkSpec, PropertySpec, UpdateSpec};
+use cursor_model::spec::{AsnSpec, Delta, Dst, ExternalSpec, PropertySpec, RouterPair, UpdateSpec};
 use cursor_model::Spec;
 
 use crate::error::{param, GenError};
@@ -34,13 +49,24 @@ use crate::error::{param, GenError};
 /// The scenario's name on the command line.
 pub const CLOS_REFRESH: &str = "clos-refresh";
 
-/// IGP weight of every link. Any value works as long as all links share it.
-pub const CLOS_WEIGHT: u32 = 1;
+/// AS number of every spine, new ones included: the first four-octet number for private use
+/// (4200000000 to 4294967294, RFC 6996).
+pub const SPINE_ASN: u32 = 4_200_000_000;
+
+/// AS number of the fabric switches of pod `q`, the new one included: 4210000012 in pod 12.
+pub fn fabric_asn(q: usize) -> u32 {
+    4_210_000_000 + q as u32
+}
+
+/// AS number of ToR `i` of pod `q`: 4220012003 for ToR 3 of pod 12.
+pub fn tor_asn(q: usize, i: usize) -> u32 {
+    4_220_000_000 + (ClosShape::MAX_TORS * q + i) as u32
+}
 
 /// The shape of the fabric, from the topology spec `clos:<pods>[:<planes>:<spines>:<tors>]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ClosShape {
-    /// Number of pods; at least 2.
+    /// Number of pods; at least 2, at most [`ClosShape::MAX_PODS`].
     pub pods: usize,
     /// Number of spine planes, which is also the number of fabric switches per pod; at least 2.
     /// Default 4.
@@ -48,7 +74,7 @@ pub struct ClosShape {
     /// Spines per plane, which is also the number of uplinks of a fabric switch; at least 2.
     /// Default 4.
     pub spines: usize,
-    /// ToRs per pod; at least 1. Default 4.
+    /// ToRs per pod; at least 1, at most [`ClosShape::MAX_TORS`]. Default 4.
     pub tors: usize,
 }
 
@@ -59,6 +85,10 @@ impl ClosShape {
     pub const SPINES: usize = 4;
     /// Default number of ToRs per pod.
     pub const TORS: usize = 4;
+    /// Most pods: [`tor_asn`] then stays inside the private range for every ToR.
+    pub const MAX_PODS: usize = 74_967;
+    /// Most ToRs per pod: their part of [`tor_asn`] has three digits.
+    pub const MAX_TORS: usize = 1000;
 
     /// The default shape with `pods` pods.
     pub fn with_pods(pods: usize) -> ClosShape {
@@ -123,6 +153,20 @@ impl ClosShape {
         if self.tors < 1 {
             return bad("0 ToRs per pod, at least 1 is needed".to_string());
         }
+        if self.pods > Self::MAX_PODS {
+            return bad(format!(
+                "{} pods, the AS numbers are enough for {}",
+                self.pods,
+                Self::MAX_PODS
+            ));
+        }
+        if self.tors > Self::MAX_TORS {
+            return bad(format!(
+                "{} ToRs per pod, the AS numbers are enough for {}",
+                self.tors,
+                Self::MAX_TORS
+            ));
+        }
         // Routers: ToRs, fabric switches and spines, and at most one new switch for each.
         let routers = self
             .pods
@@ -165,11 +209,11 @@ pub struct ClosParams {
     /// without spine replacements (rotating over planes `spine_planes..planes`); 0 for none.
     /// Default 4.
     pub fabric_every: usize,
-    /// Equal-cost paths that every pair of ToRs in different pods keeps. Default
+    /// Equal-cost paths that every pair of racks in different pods keeps. Default
     /// `planes * spines - ceil(spines / 2)`: a fabric switch swap needs that much slack (see
-    /// design.md). ToRs in the same pod keep `planes - 1`.
+    /// design.md). Racks in the same pod keep `planes - 1`.
     pub min_paths: usize,
-    /// Every cable move becomes two updates (add the new link; remove the old one).
+    /// Every cable move becomes two updates (add the new session; remove the old one).
     pub free_ports: bool,
 }
 
@@ -303,12 +347,18 @@ pub fn new_spine_name(p: usize, j: usize) -> String {
     format!("ns{p}.{j}")
 }
 
+/// The prefix of the servers below ToR `i` of pod `q`.
+pub fn rack_prefix(q: usize, i: usize) -> String {
+    format!("rack{q}.{i}")
+}
+
 /// Builds the `clos-refresh` instance. A pure function of its argument.
 ///
 /// Routers, in this order: per pod its ToRs, its fabric switches and the new fabric switch if it
-/// has one; then per plane its spines and its new spines. Links: per pod, ToR to fabric switch
-/// (by ToR, then plane), then fabric switch to spine (by plane, then spine). Updates (names
-/// `<kind>-<switch that keeps the port>-<new switch>`):
+/// has one; then per plane its spines and its new spines. eBGP sessions, one per cable: per pod,
+/// ToR to fabric switch (by ToR, then plane), then fabric switch to spine (by plane, then spine).
+/// External routes: every ToR its rack's prefix, in router order. Updates (names `<kind>-<switch
+/// that keeps the port>-<new switch>`):
 ///
 /// - `up-f<q>.<p>-ns<p>.<j>`: fabric switch `f<q>.<p>` moves its uplink from spine `s<p>.<j>`
 ///   to the new spine `ns<p>.<j>`; by plane, spine, pod;
@@ -317,53 +367,56 @@ pub fn new_spine_name(p: usize, j: usize) -> String {
 ///   `tor-t<q>.<i>-nf<q>.<p>`, ToR `t<q>.<i>` moves its plane-`p` uplink (by ToR).
 ///
 /// With `free_ports`, each of these is an `add-<keeper>-<new>` update followed by an
-/// `rm-<keeper>-<old>` update. Properties: `multipath` for every pair of ToRs, in router order.
+/// `rm-<keeper>-<old>` update. Properties: `multipath` for every pair of ToRs, in router order,
+/// from the first one to the rack of the second. The way back needs none of its own: it has the
+/// same paths, reversed.
 pub fn generate_clos(params: &ClosParams) -> Result<Spec, GenError> {
     params.validate()?;
     let s = params.shape;
     let lay = ClosLayout::new(params);
-    let mut routers = Vec::new();
+    let mut asns = Vec::new();
     for q in 0..s.pods {
-        routers.extend((0..s.tors).map(|i| tor_name(q, i)));
-        routers.extend((0..s.planes).map(|p| fabric_name(q, p)));
+        asns.extend((0..s.tors).map(|i| AsnSpec::new(tor_name(q, i), tor_asn(q, i))));
+        asns.extend((0..s.planes).map(|p| AsnSpec::new(fabric_name(q, p), fabric_asn(q))));
         if let Some(p) = lay.fabric_swap_plane(q) {
-            routers.push(new_fabric_name(q, p));
+            asns.push(AsnSpec::new(new_fabric_name(q, p), fabric_asn(q)));
         }
     }
     for p in 0..s.planes {
-        routers.extend((0..s.spines).map(|j| spine_name(p, j)));
+        asns.extend((0..s.spines).map(|j| AsnSpec::new(spine_name(p, j), SPINE_ASN)));
         if p < lay.spine_planes {
-            routers.extend((0..lay.spine_swaps_per_plane).map(|j| new_spine_name(p, j)));
+            let new = (0..lay.spine_swaps_per_plane).map(|j| new_spine_name(p, j));
+            asns.extend(new.map(|name| AsnSpec::new(name, SPINE_ASN)));
         }
     }
-    let mut spec = Spec::new(routers);
+    let mut spec = Spec::new(asns.iter().map(|a| a.router.clone()));
+    spec.asns = asns;
     for q in 0..s.pods {
         for i in 0..s.tors {
-            for p in 0..s.planes {
-                let link = LinkSpec::new(tor_name(q, i), fabric_name(q, p), CLOS_WEIGHT);
-                spec.links.push(link);
-            }
+            let uplinks = (0..s.planes).map(|p| RouterPair::new(tor_name(q, i), fabric_name(q, p)));
+            spec.ebgp.extend(uplinks);
+            let rack = ExternalSpec::new(tor_name(q, i), rack_prefix(q, i));
+            spec.external.push(rack);
         }
         for p in 0..s.planes {
-            for j in 0..s.spines {
-                let link = LinkSpec::new(fabric_name(q, p), spine_name(p, j), CLOS_WEIGHT);
-                spec.links.push(link);
-            }
+            let uplinks =
+                (0..s.spines).map(|j| RouterPair::new(fabric_name(q, p), spine_name(p, j)));
+            spec.ebgp.extend(uplinks);
         }
     }
 
-    // One cable move: `keeper` keeps its port; its link to `old` is replaced by one to `new`.
+    // One cable move: `keeper` keeps its port; its session to `old` is replaced by one to `new`.
     let mut updates = Vec::new();
     let mut cable = |kind: &str, keeper: String, old: String, new: String| {
         if params.free_ports {
-            let add = Delta::add_link(keeper.clone(), new.clone(), CLOS_WEIGHT);
+            let add = Delta::add_ebgp(keeper.clone(), new.clone());
             updates.push(UpdateSpec::new(format!("add-{keeper}-{new}"), vec![add]));
-            let rm = Delta::remove_link(keeper.clone(), old.clone());
+            let rm = Delta::remove_ebgp(keeper.clone(), old.clone());
             updates.push(UpdateSpec::new(format!("rm-{keeper}-{old}"), vec![rm]));
         } else {
             let deltas = vec![
-                Delta::remove_link(keeper.clone(), old),
-                Delta::add_link(keeper.clone(), new.clone(), CLOS_WEIGHT),
+                Delta::remove_ebgp(keeper.clone(), old),
+                Delta::add_ebgp(keeper.clone(), new.clone()),
             ];
             updates.push(UpdateSpec::new(format!("{kind}-{keeper}-{new}"), deltas));
         }
@@ -410,7 +463,7 @@ pub fn generate_clos(params: &ClosParams) -> Result<Spec, GenError> {
             let k = if qa == qb { intra } else { inter };
             spec.properties.push(PropertySpec::multipath(
                 tor_name(qa, ia),
-                Dst::router(tor_name(qb, ib)),
+                Dst::prefix(rack_prefix(qb, ib)),
                 k,
             ));
         }

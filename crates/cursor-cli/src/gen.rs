@@ -24,9 +24,11 @@ Scenarios (BGP ones ask for reachability from every router to every egress prefi
   fm2mcrr-rehome  as fm2mcrr, and the eBGP session of every egress router moves to a
                router of its cluster: brought up there (up-<new>-<old>), shut down at the
                old one (down-<old>-<new>); not with --shared-prefix or --primary-prefix
-  clos-refresh hardware refresh of a Clos fabric (--topology clos:...): old spines and fabric
-               switches are replaced by new ones, one cable move per update, while every
-               pair of racks keeps --min-paths equal-cost paths (racks in one pod: planes - 1)
+  clos-refresh hardware refresh of a Clos fabric (--topology clos:...) that routes with eBGP
+               only (RFC 7938: one AS for the spines, one per pod for its fabric switches, one
+               per ToR): old spines and fabric switches are replaced by new ones, one cable
+               move per update, while every pair of racks keeps --min-paths equal-cost paths
+               (racks in one pod: planes - 1)
 
 Topologies (--topology):
   abilene         the 11-router, 14-link Abilene backbone
@@ -100,7 +102,7 @@ pub struct GenArgs {
     #[arg(long, value_name = "K")]
     pub min_paths: Option<usize>,
     /// clos-refresh: switches have spare ports, so every cable move becomes two updates (add
-    /// the new link, remove the old one).
+    /// the new session, remove the old one).
     #[arg(long)]
     pub free_ports: bool,
     /// Indented JSON instead of compact.
@@ -207,11 +209,11 @@ fn run_clos(args: &GenArgs) -> Result<(), Failure> {
     json.push('\n');
     io::write_output(args.output.as_deref(), json.as_bytes())?;
     eprintln!(
-        "{CLOS_REFRESH} on {shape}: {} routers, {} links, {} updates, {} property entries, \
+        "{CLOS_REFRESH} on {shape}: {} routers, {} eBGP sessions, {} updates, {} property entries, \
          {} spines replaced (planes 0..{}), {} fabric switches replaced, at least {} of {} \
          paths between pods{}",
         spec.routers.len(),
-        spec.links.len(),
+        spec.ebgp.len(),
         spec.updates.len(),
         spec.properties.len(),
         lay.spine_swaps(),

@@ -70,15 +70,16 @@ pub struct SynthArgs {
     /// Worker threads; 0 means one per core. The fallback uses at most 8, on large rule sets.
     #[arg(long, value_name = "N", default_value_t = Options::default().threads)]
     pub threads: usize,
-    /// One next hop per router (the lowest link) instead of equal-cost multi-path forwarding.
+    /// One next hop per router (the lowest link, or the first eBGP neighbour) instead of equal-cost
+    /// multi-path forwarding.
     #[arg(long)]
     pub no_ecmp: bool,
     /// Largest number of cubes the violation of one property instance may have.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_cubes_per_property)]
     pub max_cubes: usize,
     /// Largest number of live BDD nodes one task may hold (a task: the properties towards one
-    /// IGP destination, or the BGP prefixes announced by the same egress routers); no BDD
-    /// manager ever holds more than twice this.
+    /// IGP destination, or the BGP prefixes announced by the same routers); no BDD manager ever
+    /// holds more than twice this.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_bdd_nodes)]
     pub max_nodes: usize,
     /// Compute every waypoint instance towards a prefix exactly. By default such an instance
@@ -92,6 +93,7 @@ pub struct SynthArgs {
     /// is stronger than the default reading (the forwarding path to the selected egress
     /// traverses the waypoint): an order found with it is also safe under the default reading,
     /// but a property can be violated at an end (exit code 3) where the default reading is not.
+    /// No effect in a network with eBGP sessions between its routers.
     #[arg(long)]
     pub egress_waypoints: bool,
     /// Level-based synthesis only: when the stringent rules are cyclic, stop with exit code 4
@@ -115,9 +117,9 @@ pub struct SynthArgs {
     /// over from its last candidate order; 0 means no limit.
     #[arg(long, value_name = "N", default_value_t = Options::default().max_dead_ends)]
     pub max_dead_ends: u64,
-    /// Order of the BDD variables in the IGP runs; the rules describe the same states either way.
-    /// `boundary` applies to the runs with targets (the label DAGs of properties); runs
-    /// without targets allocate on first use under either value.
+    /// Order of the BDD variables in the IGP and eBGP runs; the rules describe the same states
+    /// either way, their number can differ. `boundary` applies to the runs with targets (the
+    /// label DAGs of properties); runs without targets allocate on first use under either value.
     #[arg(long, value_name = "ORDER", value_enum, default_value_t = IgpOrder::Boundary)]
     pub igp_order: IgpOrder,
     /// Run every IGP run on all the updates in its cost corridor, without refining the update
