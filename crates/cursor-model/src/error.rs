@@ -54,6 +54,45 @@ pub enum ModelError {
         /// The other router.
         b: String,
     },
+    /// Two initial eBGP sessions between the same routers.
+    DuplicateEbgp {
+        /// One router.
+        a: String,
+        /// The other router.
+        b: String,
+    },
+    /// Two AS numbers for the same router.
+    DuplicateAsn {
+        /// The router.
+        router: String,
+    },
+    /// An AS number of [`crate::RESERVED_ASNS`].
+    ReservedAsn {
+        /// The router.
+        router: String,
+        /// The AS number.
+        asn: u32,
+    },
+    /// An eBGP session at a router without an AS number.
+    MissingAsn {
+        /// The router.
+        router: String,
+        /// Where it was used.
+        context: String,
+    },
+    /// An eBGP session inside one AS, or an iBGP session between two.
+    WrongSessionType {
+        /// One router.
+        a: String,
+        /// AS number of `a`.
+        asn_a: u32,
+        /// The other router.
+        b: String,
+        /// AS number of `b`.
+        asn_b: u32,
+        /// Where it was used.
+        context: String,
+    },
     /// Two initial external routes for the same prefix at the same router.
     DuplicateExternal {
         /// The router.
@@ -126,6 +165,37 @@ impl fmt::Display for ModelError {
             }
             ModelError::DuplicateSession { a, b } => {
                 write!(f, "duplicate iBGP session between \"{a}\" and \"{b}\"")
+            }
+            ModelError::DuplicateEbgp { a, b } => {
+                write!(f, "duplicate eBGP session between \"{a}\" and \"{b}\"")
+            }
+            ModelError::DuplicateAsn { router } => {
+                write!(f, "router \"{router}\" has two AS numbers")
+            }
+            ModelError::ReservedAsn { router, asn } => {
+                write!(f, "AS number {asn} of router \"{router}\" is reserved")
+            }
+            ModelError::MissingAsn { router, context } => {
+                write!(f, "router \"{router}\" in {context} has no AS number")
+            }
+            ModelError::WrongSessionType {
+                a,
+                asn_a,
+                b,
+                asn_b,
+                context,
+            } => {
+                if asn_a == asn_b {
+                    write!(
+                        f,
+                        "{context} is an eBGP session, but \"{a}\" and \"{b}\" are both in AS {asn_a}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{context} is an iBGP session, but \"{a}\" is in AS {asn_a} and \"{b}\" in AS {asn_b}"
+                    )
+                }
             }
             ModelError::DuplicateExternal { router, prefix } => write!(
                 f,

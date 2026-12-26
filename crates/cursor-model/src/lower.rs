@@ -50,6 +50,7 @@ struct Lowerer<'a> {
     /// Per directed link: the update that touched it.
     link_touched: Vec<Option<UpdateId>>,
     session_pairs: HashMap<(RouterId, RouterId), Slot>,
+    ebgp_pairs: HashMap<(RouterId, RouterId), Slot>,
     external_keys: HashMap<(RouterId, PrefixId), Slot>,
 }
 
@@ -74,6 +75,52 @@ impl<'a> Lowerer<'a> {
             });
         }
         Ok((ia, ib))
+    }
+
+    /// The routers of an iBGP session. AS numbers are optional for iBGP; two that are given must
+    /// agree.
+    fn ibgp_pair(
+        &self,
+        s: &SessionSpec,
+        context: &dyn Fn() -> String,
+    ) -> Result<(RouterId, RouterId)> {
+        let (a, b) = self.pair(&s.a, &s.b, context)?;
+        match (self.net.asns[a as usize], self.net.asns[b as usize]) {
+            (Some(asn_a), Some(asn_b)) if asn_a != asn_b => Err(ModelError::WrongSessionType {
+                a: s.a.clone(),
+                asn_a,
+                b: s.b.clone(),
+                asn_b,
+                context: context(),
+            }),
+            _ => Ok((a, b)),
+        }
+    }
+
+    /// The routers of an eBGP session. Both need an AS number, and different ones.
+    fn ebgp_pair(
+        &self,
+        s: &RouterPair,
+        context: &dyn Fn() -> String,
+    ) -> Result<(RouterId, RouterId)> {
+        let (a, b) = self.pair(&s.a, &s.b, context)?;
+        let asn = |name: &str, r: RouterId| {
+            self.net.asns[r as usize].ok_or_else(|| ModelError::MissingAsn {
+                router: name.to_string(),
+                context: context(),
+            })
+        };
+        let (asn_a, asn_b) = (asn(&s.a, a)?, asn(&s.b, b)?);
+        if asn_a == asn_b {
+            return Err(ModelError::WrongSessionType {
+                a: s.a.clone(),
+                asn_a,
+                b: s.b.clone(),
+                asn_b,
+                context: context(),
+            });
+        }
+        Ok((a, b))
     }
 
     fn prefix_or_insert(&mut self, name: &'a str) -> PrefixId {
@@ -134,6 +181,22 @@ impl<'a> Lowerer<'a> {
         }
         self.net.routers = spec.routers.clone();
 
+        self.net.asns = vec![None; spec.routers.len()];
+        for (i, s) in spec.asns.iter().enumerate() {
+            let router = self.router(&s.router, || format!("AS number {i}"))?;
+            if RESERVED_ASNS.contains(&s.asn) {
+                return Err(ModelError::ReservedAsn {
+                    router: s.router.clone(),
+                    asn: s.asn,
+                });
+            }
+            if self.net.asns[router as usize].replace(s.asn).is_some() {
+                return Err(ModelError::DuplicateAsn {
+                    router: s.router.clone(),
+                });
+            }
+        }
+
         let mut update_names = HashSet::default();
         update_names.reserve(spec.updates.len());
         for u in &spec.updates {
@@ -162,7 +225,7 @@ impl<'a> Lowerer<'a> {
 
         for (i, s) in spec.ibgp.iter().enumerate() {
             let ctx = || format!("iBGP session {i} ({}-{})", s.a, s.b);
-            let (a, b) = self.pair(&s.a, &s.b, &ctx)?;
+            let (a, b) = self.ibgp_pair(s, &ctx)?;
             if self.session_pairs.contains_key(&pair_key(a, b)) {
                 return Err(ModelError::DuplicateSession {
                     a: s.a.clone(),
@@ -177,6 +240,30 @@ impl<'a> Lowerer<'a> {
                 presence: Presence::Always,
             });
             self.session_pairs.insert(
+                pair_key(a, b),
+                Slot {
+                    index,
+                    touched: None,
+                },
+            );
+        }
+
+        for (i, s) in spec.ebgp.iter().enumerate() {
+            let ctx = || format!("eBGP session {i} ({}-{})", s.a, s.b);
+            let (a, b) = self.ebgp_pair(s, &ctx)?;
+            if self.ebgp_pairs.contains_key(&pair_key(a, b)) {
+                return Err(ModelError::DuplicateEbgp {
+                    a: s.a.clone(),
+                    b: s.b.clone(),
+                });
+            }
+            let index = self.net.ebgp.len() as u32;
+            self.net.ebgp.push(EbgpFact {
+                a,
+                b,
+                presence: Presence::Always,
+            });
+            self.ebgp_pairs.insert(
                 pair_key(a, b),
                 Slot {
                     index,
@@ -292,7 +379,7 @@ impl<'a> Lowerer<'a> {
             }
             Delta::AddSession(s) | Delta::SetSession(s) => {
                 let is_set = matches!(d, Delta::SetSession(_));
-                let (a, b) = self.pair(&s.a, &s.b, &ctx)?;
+                let (a, b) = self.ibgp_pair(s, &ctx)?;
                 let element = || format!("iBGP session {}-{}", s.a, s.b);
                 let key = pair_key(a, b);
                 let existing = self.session_pairs.get(&key).copied();
@@ -350,6 +437,58 @@ impl<'a> Lowerer<'a> {
                 }
                 self.net.sessions[slot.index as usize].presence = Presence::Before(u);
                 self.session_pairs.insert(
+                    key,
+                    Slot {
+                        index: slot.index,
+                        touched: Some(u),
+                    },
+                );
+            }
+            Delta::AddEbgp(s) => {
+                let (a, b) = self.ebgp_pair(s, &ctx)?;
+                let element = || format!("eBGP session {}-{}", s.a, s.b);
+                let key = pair_key(a, b);
+                match self.ebgp_pairs.get(&key) {
+                    Some(&Slot {
+                        touched: Some(t), ..
+                    }) => return Err(self.touched_twice(element(), t, u)),
+                    Some(_) => {
+                        return Err(ModelError::AlreadyExists {
+                            element: element(),
+                            update: uname.clone(),
+                        })
+                    }
+                    None => {}
+                }
+                let index = self.net.ebgp.len() as u32;
+                self.net.ebgp.push(EbgpFact {
+                    a,
+                    b,
+                    presence: Presence::After(u),
+                });
+                self.ebgp_pairs.insert(
+                    key,
+                    Slot {
+                        index,
+                        touched: Some(u),
+                    },
+                );
+            }
+            Delta::RemoveEbgp(s) => {
+                let (a, b) = self.pair(&s.a, &s.b, &ctx)?;
+                let element = || format!("eBGP session {}-{}", s.a, s.b);
+                let key = pair_key(a, b);
+                let Some(slot) = self.ebgp_pairs.get(&key).copied() else {
+                    return Err(ModelError::Missing {
+                        element: element(),
+                        update: uname.clone(),
+                    });
+                };
+                if let Some(t) = slot.touched {
+                    return Err(self.touched_twice(element(), t, u));
+                }
+                self.net.ebgp[slot.index as usize].presence = Presence::Before(u);
+                self.ebgp_pairs.insert(
                     key,
                     Slot {
                         index: slot.index,
@@ -536,6 +675,7 @@ impl Network {
             link_pairs: HashMap::default(),
             link_touched: Vec::new(),
             session_pairs: HashMap::default(),
+            ebgp_pairs: HashMap::default(),
             external_keys: HashMap::default(),
         };
         // Sessions dominate a large instance: size their tables once.

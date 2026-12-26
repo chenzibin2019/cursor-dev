@@ -22,6 +22,10 @@ pub const MIN_WEIGHT: u32 = 1;
 /// overflowing `u64`.
 pub const MAX_WEIGHT: u32 = 16_777_215;
 
+/// AS numbers no router may have: AS 0 (RFC 7607) and the last numbers of the two-octet and the
+/// four-octet range (RFC 7300).
+pub const RESERVED_ASNS: [u32; 3] = [0, 65_535, u32::MAX];
+
 /// When a configuration element exists, in terms of one update variable `v_u`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Presence {
@@ -99,6 +103,18 @@ pub struct SessionFact {
     pub presence: Presence,
 }
 
+/// An eBGP session fact: a single-hop session over a cable of its own between two routers of
+/// different ASes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EbgpFact {
+    /// One router.
+    pub a: RouterId,
+    /// The other router.
+    pub b: RouterId,
+    /// When the session, and with it the cable, exists.
+    pub presence: Presence,
+}
+
 /// BGP attributes of an external route.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RouteAttrs {
@@ -123,7 +139,8 @@ impl Default for RouteAttrs {
     }
 }
 
-/// An external route fact: `router` learns `prefix` over eBGP with these attributes.
+/// An external route fact: `router` originates `prefix`, or learns it over eBGP from outside
+/// the modelled network, with these attributes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ExternalFact {
     /// Egress router.
@@ -217,6 +234,8 @@ impl Csr {
 pub struct Network {
     /// Router names, indexed by [`RouterId`].
     pub routers: Vec<String>,
+    /// AS number of every router, indexed by [`RouterId`]; `None` where the spec gives none.
+    pub asns: Vec<Option<u32>>,
     /// Update names, indexed by [`UpdateId`].
     pub updates: Vec<String>,
     /// Prefix names, indexed by [`PrefixId`], in order of first appearance (initial external
@@ -228,6 +247,9 @@ pub struct Network {
     /// Session facts: initial sessions in spec order, then facts created by updates in update
     /// order.
     pub sessions: Vec<SessionFact>,
+    /// eBGP session facts, ordered like `sessions`. The two routers of a fact have AS numbers,
+    /// and different ones.
+    pub ebgp: Vec<EbgpFact>,
     /// External route facts, ordered like `sessions`.
     pub externals: Vec<ExternalFact>,
     /// Property instances. Each property of the spec is expanded in spec order; a wildcard source
@@ -355,9 +377,10 @@ impl Network {
         self.links.iter().any(|l| !l.always_exists())
     }
 
-    /// True if some iBGP session or external route depends on an update.
+    /// True if some iBGP session, eBGP session or external route depends on an update.
     pub fn bgp_is_dynamic(&self) -> bool {
         self.sessions.iter().any(|s| !s.presence.is_always())
+            || self.ebgp.iter().any(|s| !s.presence.is_always())
             || self.externals.iter().any(|e| !e.presence.is_always())
     }
 }
