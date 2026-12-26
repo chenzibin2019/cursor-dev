@@ -16,7 +16,8 @@
 //! `learn` with `--fallback-search` as in `cursor synth`; the output says when it found the
 //! order), and then builds each of
 //! the `n + 1` configurations along the returned sequence concretely (plain Dijkstra and plain
-//! BiNode, `cursor_testkit::brute`) and checks every property instance in it. With
+//! BiNode, `cursor_testkit::brute`; for `clos-refresh` plain eBGP, `cursor_testkit::path_vector`)
+//! and checks every property instance in it. With
 //! `--egress-waypoints` the instances read by egress are also checked under that reading.
 //! `--reversed` walks the sequence backwards instead: a control that shows the check finding
 //! violations, since that order breaks the rules of every paper scenario that has any. Not for
@@ -379,11 +380,20 @@ fn walk(net: &Network, opts: &Options, walked: &[u32], threads: usize) -> ExitCo
     if let Some((k, idx, default)) = *first.lock().unwrap() {
         let p = &net.properties[idx];
         let mut paths = String::new();
-        if let (PropertyKind::MultiPath { min_paths }, Target::Router(d)) = (p.kind, p.dst) {
+        if let PropertyKind::MultiPath { min_paths } = p.kind {
             let a = prefix_assignment(nu, walked, k);
             let mut st = State::new(net, &g, &a, opts.ecmp);
-            let n = st.forwarding(d).paths(&g, p.src, u64::from(min_paths));
-            paths = format!(", {n} paths there");
+            let cap = u64::from(min_paths);
+            let n = match p.dst {
+                Target::Router(d) => Some(st.forwarding(d).paths(&g, p.src, cap)),
+                Target::Prefix(x) if !net.ebgp.is_empty() => {
+                    Some(st.path_vector(x).paths(p.src, cap))
+                }
+                Target::Prefix(_) => None,
+            };
+            if let Some(n) = n {
+                paths = format!(", {n} paths there");
+            }
         }
         let last = if k > 0 {
             format!(" (the last one {})", net.updates[walked[k - 1] as usize])

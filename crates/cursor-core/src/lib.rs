@@ -12,6 +12,7 @@
 //! - [`igp`]: the graph abstraction and the symbolic Dijkstra that builds a label DAG.
 //! - [`order`]: the boundary order of the BDD variables of an IGP run (graph part).
 //! - [`bgp`]: the route multiplexing graph, prefix classes and BGP selection (Eq. 6, Eq. 9).
+//! - [`ebgp`]: the symbolic path-vector run of a network with eBGP sessions between its routers.
 //! - [`fwd`]: waypoint and multi-path violations as dynamic programs over a label DAG.
 //! - [`blocks`]: biconnected components of the IGP graph and the reductions they allow.
 //! - [`pipeline`]: slicing into tasks, the parallel run, merging, synthesis (level-based, with
@@ -22,6 +23,7 @@
 
 pub mod bgp;
 pub mod blocks;
+pub mod ebgp;
 pub mod fwd;
 pub mod igp;
 pub mod order;
