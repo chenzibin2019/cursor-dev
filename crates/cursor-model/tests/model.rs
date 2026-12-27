@@ -25,6 +25,36 @@ fn base() -> Spec {
     s
 }
 
+/// An eBGP fabric: a spine, the two fabric switches of a pod in one AS, and a rack on the first
+/// of them.
+fn fabric() -> Spec {
+    let mut s = Spec::new(["S1", "F1", "F2", "T1"]);
+    s.asns = vec![
+        AsnSpec::new("S1", 4_200_000_000),
+        AsnSpec::new("F1", 65_001),
+        AsnSpec::new("F2", 65_001),
+        AsnSpec::new("T1", 65_101),
+    ];
+    s.ebgp = vec![
+        RouterPair::new("S1", "F1"),
+        RouterPair::new("F2", "S1"),
+        RouterPair::new("T1", "F1"),
+    ];
+    s.external = vec![ExternalSpec::new("T1", "rack")];
+    s
+}
+
+/// The error of [`fabric`] with one update of these deltas each.
+fn fabric_err(deltas: Vec<Vec<Delta>>) -> ModelError {
+    let mut s = fabric();
+    s.updates = deltas
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| UpdateSpec::new(format!("u{i}"), d))
+        .collect();
+    Network::from_spec(&s).expect_err("invalid spec")
+}
+
 fn with_updates(deltas: Vec<Vec<Delta>>) -> Spec {
     let mut s = base();
     s.updates = deltas
@@ -113,6 +143,29 @@ fn every_delta_and_property_round_trips() {
 }
 
 #[test]
+fn ebgp_round_trips() {
+    let mut spec = fabric();
+    spec.updates = vec![UpdateSpec::new(
+        "move",
+        vec![Delta::remove_ebgp("T1", "F1"), Delta::add_ebgp("T1", "F2")],
+    )];
+    let json = spec.to_json();
+    assert_eq!(Spec::from_json(&json).unwrap(), spec);
+    assert_eq!(Spec::from_json(&spec.to_json_pretty()).unwrap(), spec);
+    for text in [
+        r#""asns":[{"router":"S1","asn":4200000000},"#,
+        r#""links":[],"ebgp":[{"a":"S1","b":"F1"},"#,
+        r#"{"remove_ebgp":{"a":"T1","b":"F1"}}"#,
+        r#"{"add_ebgp":{"a":"T1","b":"F2"}}"#,
+    ] {
+        assert!(json.contains(text), "{text} missing from {json}");
+    }
+    // Specs without eBGP do not mention it.
+    let json = base().to_json();
+    assert!(!json.contains("asns") && !json.contains("ebgp"), "{json}");
+}
+
+#[test]
 fn parses_the_design_example() {
     let text = r#"{
       "routers": ["R1", "R2", "R3"],
@@ -159,6 +212,9 @@ fn unknown_fields_are_rejected() {
         r#"{"routers":["A","B"],"links":[],"updates":[{"id":"u","deltas":[],"when":0}]}"#,
         r#"{"routers":["A","B"],"links":[],"properties":[{"reachability":{"src":"A","dst":"B","via":"A"}}]}"#,
         r#"{"routers":["A","B"],"links":[],"properties":[{"loop_free":{"src":"A","dst":"B"}}]}"#,
+        r#"{"routers":["A"],"links":[],"asns":[{"router":"A","asn":1,"tier":2}]}"#,
+        r#"{"routers":["A"],"links":[],"asns":[{"router":"A","asn":4294967296}]}"#,
+        r#"{"routers":["A","B"],"links":[],"ebgp":[{"a":"A","b":"B","kind":"peer"}]}"#,
     ];
     for text in bad {
         assert!(Spec::from_json(text).is_err(), "accepted {text}");
@@ -317,6 +373,52 @@ fn every_delta_lowers_to_guarded_facts() {
     assert!(net.igp_is_dynamic());
     assert!(net.links_change_existence());
     assert!(net.bgp_is_dynamic());
+}
+
+#[test]
+fn ebgp_lowers_to_guarded_facts() {
+    use Presence::*;
+    let mut spec = fabric();
+    let net = Network::from_spec(&spec).unwrap();
+    assert_eq!(
+        net.asns,
+        vec![
+            Some(4_200_000_000),
+            Some(65_001),
+            Some(65_001),
+            Some(65_101)
+        ]
+    );
+    assert!(!net.bgp_is_dynamic());
+    spec.updates = vec![
+        UpdateSpec::new(
+            "move",
+            vec![
+                // The session is T1-F1, removed here in the other orientation.
+                Delta::remove_ebgp("F1", "T1"),
+                Delta::add_ebgp("F2", "T1"),
+            ],
+        ),
+        UpdateSpec::new("drain", vec![Delta::remove_ebgp("S1", "F1")]),
+    ];
+    let net = Network::from_spec(&spec).unwrap();
+    // Initial sessions in spec order, then those added by updates; orientations as given.
+    let facts: Vec<(u32, u32, Presence)> =
+        net.ebgp.iter().map(|f| (f.a, f.b, f.presence)).collect();
+    assert_eq!(
+        facts,
+        vec![
+            (0, 1, Before(1)),
+            (2, 0, Always),
+            (3, 1, Before(0)),
+            (2, 3, After(0)),
+        ]
+    );
+    assert!(net.bgp_is_dynamic());
+    assert!(!net.igp_is_dynamic());
+    assert_eq!((net.num_links(), net.sessions.len()), (0, 0));
+    // A network without AS numbers has a slot per router all the same.
+    assert_eq!(lower(vec![]).asns, vec![None; 4]);
 }
 
 #[test]
@@ -559,6 +661,147 @@ fn duplicate_elements() {
         }
     );
     assert!(display(&e).contains("R3") && display(&e).contains("\"d\""));
+}
+
+#[test]
+fn bad_as_numbers() {
+    let mut s = fabric();
+    s.asns.push(AsnSpec::new("T9", 1));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::UnknownRouter { name, .. } if name == "T9"));
+    assert!(display(&e).contains("AS number 4"), "{e}");
+    // A second number for a router, the same or another one.
+    for asn in [65_101, 65_102] {
+        let mut s = fabric();
+        s.asns.push(AsnSpec::new("T1", asn));
+        let e = Network::from_spec(&s).unwrap_err();
+        assert_eq!(
+            e,
+            ModelError::DuplicateAsn {
+                router: "T1".into()
+            }
+        );
+        assert!(display(&e).contains("\"T1\""));
+    }
+    for asn in RESERVED_ASNS {
+        let mut s = fabric();
+        s.asns[3].asn = asn;
+        let e = Network::from_spec(&s).unwrap_err();
+        assert_eq!(
+            e,
+            ModelError::ReservedAsn {
+                router: "T1".into(),
+                asn
+            }
+        );
+        assert!(display(&e).contains(&asn.to_string()));
+    }
+    // The ends of the private ranges are fine, and so is the number of a router that is not a
+    // neighbour (S1 has the third one).
+    for asn in [64_512, 65_534, 4_200_000_000, 4_294_967_294] {
+        let mut s = fabric();
+        s.asns[3].asn = asn;
+        assert_eq!(Network::from_spec(&s).unwrap().asns[3], Some(asn));
+    }
+}
+
+#[test]
+fn bad_ebgp_sessions() {
+    let mut s = fabric();
+    s.ebgp.push(RouterPair::new("F1", "S1"));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert_eq!(
+        e,
+        ModelError::DuplicateEbgp {
+            a: "F1".into(),
+            b: "S1".into()
+        }
+    );
+    assert!(display(&e).contains("eBGP"));
+
+    let mut s = fabric();
+    s.ebgp.push(RouterPair::new("S1", "S1"));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::SelfLoop { router, .. } if router == "S1"));
+
+    let mut s = fabric();
+    s.ebgp.push(RouterPair::new("S1", "X"));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::UnknownRouter { name, .. } if name == "X"));
+
+    // Both routers need an AS number, in the initial configuration and in an update.
+    let mut s = fabric();
+    s.asns.pop();
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::MissingAsn { router, .. } if router == "T1"));
+    assert!(display(&e).contains("eBGP session 2 (T1-F1)"), "{e}");
+    s.ebgp.pop();
+    s.updates = vec![UpdateSpec::new("u0", vec![Delta::add_ebgp("F1", "T1")])];
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::MissingAsn { router, .. } if router == "T1"));
+    assert!(display(&e).contains("update \"u0\""), "{e}");
+
+    // eBGP between two ASes only, iBGP inside one only.
+    let mut s = fabric();
+    s.ebgp.push(RouterPair::new("F1", "F2"));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::WrongSessionType { asn_a, asn_b, .. } if asn_a == asn_b));
+    assert!(display(&e).contains("both in AS 65001"), "{e}");
+    assert_eq!(
+        std::mem::discriminant(&e),
+        std::mem::discriminant(&fabric_err(vec![vec![Delta::add_ebgp("F2", "F1")]]))
+    );
+    let mut s = fabric();
+    s.ibgp.push(SessionSpec::peer("F1", "F2"));
+    assert!(Network::from_spec(&s).is_ok());
+    s.ibgp.push(SessionSpec::peer("F1", "T1"));
+    let e = Network::from_spec(&s).unwrap_err();
+    assert!(matches!(&e, ModelError::WrongSessionType { asn_a, asn_b, .. } if asn_a != asn_b));
+    assert!(
+        display(&e).contains("65001") && display(&e).contains("65101"),
+        "{e}"
+    );
+    let e = fabric_err(vec![vec![Delta::add_session(
+        "T1",
+        "F1",
+        SessionKind::Peer,
+    )]]);
+    assert!(matches!(e, ModelError::WrongSessionType { .. }));
+    // Without AS numbers an iBGP session needs no check (`base` has none).
+    assert!(Network::from_spec(&base()).is_ok());
+}
+
+#[test]
+fn bad_ebgp_deltas() {
+    // F2-T1 is not a session of the initial configuration, S1-F2 is.
+    let e = fabric_err(vec![vec![Delta::remove_ebgp("F2", "T1")]]);
+    assert!(matches!(&e, ModelError::Missing { update, .. } if update == "u0"));
+    assert!(display(&e).contains("eBGP session F2-T1"), "{e}");
+    let e = fabric_err(vec![vec![Delta::add_ebgp("S1", "F2")]]);
+    assert!(matches!(&e, ModelError::AlreadyExists { update, .. } if update == "u0"));
+    assert!(display(&e).contains("eBGP session S1-F2"), "{e}");
+    let e = fabric_err(vec![vec![Delta::add_ebgp("S1", "S1")]]);
+    assert!(matches!(e, ModelError::SelfLoop { .. }));
+    for (a, b) in [
+        (Delta::remove_ebgp("S1", "F1"), Delta::add_ebgp("F1", "S1")),
+        (
+            Delta::remove_ebgp("S1", "F1"),
+            Delta::remove_ebgp("F1", "S1"),
+        ),
+        (Delta::add_ebgp("T1", "F2"), Delta::remove_ebgp("F2", "T1")),
+        (Delta::add_ebgp("T1", "F2"), Delta::add_ebgp("F2", "T1")),
+    ] {
+        let e = fabric_err(vec![vec![a.clone()], vec![b.clone()]]);
+        assert!(
+            matches!(&e, ModelError::TouchedTwice { first, second, .. } if first == "u0" && second == "u1"),
+            "{a:?} then {b:?}: {e:?}"
+        );
+        let e = fabric_err(vec![vec![a.clone(), b.clone()]]);
+        assert!(
+            matches!(&e, ModelError::TouchedTwice { first, second, .. } if first == "u0" && second == "u0"),
+            "{a:?} with {b:?}: {e:?}"
+        );
+    }
 }
 
 #[test]

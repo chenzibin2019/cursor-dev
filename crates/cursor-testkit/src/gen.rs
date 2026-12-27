@@ -1,5 +1,6 @@
-//! Random small instances for the cross-checks: IGP-only networks ([`random_network`]) and
-//! BGP networks ([`random_bgp_network`]).
+//! Random small instances for the cross-checks: IGP-only networks ([`random_network`]), BGP
+//! networks ([`random_bgp_network`]) and networks with eBGP sessions between their routers
+//! ([`random_ebgp_network`]).
 //!
 //! Networks are connected, with small weights (1 to 10 by default) so that equal-cost paths are
 //! common. Updates are drawn from `set_weight` (both directions or one), `add_link` and
@@ -9,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cursor_model::spec::{
-    Delta, Dst, ExternalSpec, LinkSpec, PropertySpec, SessionSpec, UpdateSpec, WILDCARD,
+    AsnSpec, Delta, Dst, ExternalSpec, LinkSpec, PropertySpec, RouterPair, SessionSpec, UpdateSpec,
+    WILDCARD,
 };
 use cursor_model::{Network, SessionKind, Spec};
 
@@ -570,6 +572,176 @@ fn router_index(e: &ExternalSpec, n: usize) -> usize {
 /// A random lowered BGP network.
 pub fn random_bgp_network(rng: &mut Rng, cfg: &BgpGenConfig) -> Network {
     let spec = random_bgp_spec(rng, cfg);
+    Network::from_spec(&spec)
+        .unwrap_or_else(|e| panic!("generated spec does not lower: {e}\n{}", spec.to_json()))
+}
+
+/// Shape of the random networks with eBGP sessions between their routers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EbgpGenConfig {
+    /// Fewest routers.
+    pub min_routers: usize,
+    /// Most routers.
+    pub max_routers: usize,
+    /// Most AS numbers, at least 2. The fewer there are, the more paths loop detection drops.
+    pub max_ases: usize,
+    /// Most updates.
+    pub max_updates: usize,
+    /// Most property specs.
+    pub max_properties: usize,
+}
+
+impl Default for EbgpGenConfig {
+    fn default() -> Self {
+        EbgpGenConfig {
+            min_routers: 3,
+            max_routers: 8,
+            max_ases: 6,
+            max_updates: 9,
+            max_properties: 8,
+        }
+    }
+}
+
+/// A random spec with eBGP sessions between the routers and no links (3 to 8 routers by
+/// default).
+///
+/// - AS numbers: 2 to `max_ases` different ones, drawn per router, so that routers share them.
+/// - Sessions: each pair of routers in different ASes has one with the same probability, from
+///   sparse to nearly complete networks.
+/// - External routes for the prefixes `p0`, `p1`, `p2` at 1 to 3 routers each: two thirds are
+///   the router's own (path length 0), the others arrive over 1 to 3 ASes.
+/// - Up to `max_updates` updates: a session is added, removed or moved to another router (both in
+///   one update), an external route is added, removed or changed. Every element is touched at most
+///   once.
+/// - Properties of all three kinds towards the prefixes, some with a wildcard source.
+pub fn random_ebgp_spec(rng: &mut Rng, cfg: &EbgpGenConfig) -> Spec {
+    let n = rng.range(cfg.min_routers as u64, cfg.max_routers as u64) as usize;
+    let mut spec = Spec::new((0..n).map(name));
+    let ases = rng.range(2, cfg.max_ases.max(2) as u64);
+    let mut asn: Vec<u32> = (0..n).map(|_| 65_001 + rng.below(ases) as u32).collect();
+    // Two routers in different ASes at least.
+    if asn.iter().all(|&a| a == asn[0]) {
+        asn[0] = 65_000;
+    }
+    spec.asns = (0..n).map(|r| AsnSpec::new(name(r), asn[r])).collect();
+    let pair = |a: usize, b: usize| (a.min(b), a.max(b));
+    let oriented = |rng: &mut Rng, (a, b): (usize, usize)| {
+        if rng.chance(1, 2) {
+            RouterPair::new(name(a), name(b))
+        } else {
+            RouterPair::new(name(b), name(a))
+        }
+    };
+
+    let mut sessions: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let density = rng.range(3, 9);
+    for a in 0..n {
+        for b in a + 1..n {
+            if asn[a] != asn[b] && rng.below(10) < density {
+                sessions.insert((a, b));
+                spec.ebgp.push(oriented(rng, (a, b)));
+            }
+        }
+    }
+
+    let external = |rng: &mut Rng, r: usize, p: &str| {
+        let len = if rng.chance(2, 3) { 0 } else { rng.range(1, 3) };
+        ExternalSpec::new(name(r), p).as_path_len(len as u32)
+    };
+    let prefixes: Vec<String> = (0..rng.range(1, 3)).map(|p| format!("p{p}")).collect();
+    let mut externals: BTreeSet<(usize, String)> = BTreeSet::new();
+    for p in &prefixes {
+        let mut routers: Vec<usize> = (0..n).collect();
+        rng.shuffle(&mut routers);
+        for &r in &routers[..rng.range(1, 3.min(n as u64)) as usize] {
+            spec.external.push(external(rng, r, p));
+            externals.insert((r, p.clone()));
+        }
+    }
+
+    // Elements an update has touched already, sessions added by updates included.
+    let mut session_touched: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut ext_touched: BTreeSet<(usize, String)> = BTreeSet::new();
+    for u in 0..rng.index(cfg.max_updates + 1) {
+        let mut deltas = Vec::new();
+        for _attempt in 0..30 {
+            let a = rng.index(n);
+            let b = rng.index(n);
+            let c = rng.index(n);
+            let known = |s: &(usize, usize)| sessions.contains(s);
+            let can_add = |touched: &BTreeSet<(usize, usize)>, x: usize, y: usize| {
+                asn[x] != asn[y] && !known(&pair(x, y)) && !touched.contains(&pair(x, y))
+            };
+            let can_remove = |touched: &BTreeSet<(usize, usize)>, x: usize, y: usize| {
+                known(&pair(x, y)) && !touched.contains(&pair(x, y))
+            };
+            match rng.index(6) {
+                // The session of `a` moves from `b` to `c`.
+                0 | 1 => {
+                    if !can_remove(&session_touched, a, b) || !can_add(&session_touched, a, c) {
+                        continue;
+                    }
+                    session_touched.insert(pair(a, b));
+                    session_touched.insert(pair(a, c));
+                    deltas.push(Delta::RemoveEbgp(oriented(rng, (a, b))));
+                    deltas.push(Delta::AddEbgp(oriented(rng, (a, c))));
+                }
+                2 => {
+                    if !can_remove(&session_touched, a, b) {
+                        continue;
+                    }
+                    session_touched.insert(pair(a, b));
+                    deltas.push(Delta::RemoveEbgp(oriented(rng, (a, b))));
+                }
+                3 => {
+                    if !can_add(&session_touched, a, b) {
+                        continue;
+                    }
+                    session_touched.insert(pair(a, b));
+                    deltas.push(Delta::AddEbgp(oriented(rng, (a, b))));
+                }
+                kind => {
+                    let p = &prefixes[rng.index(prefixes.len())];
+                    let key = (a, p.clone());
+                    if ext_touched.contains(&key) {
+                        continue;
+                    }
+                    deltas.push(match (externals.contains(&key), kind) {
+                        (false, _) => Delta::add_external(external(rng, a, p)),
+                        (true, 4) => Delta::remove_external(name(a), p),
+                        (true, _) => Delta::set_external(external(rng, a, p)),
+                    });
+                    ext_touched.insert(key);
+                }
+            }
+            break;
+        }
+        if !deltas.is_empty() {
+            spec.updates.push(UpdateSpec::new(format!("u{u}"), deltas));
+        }
+    }
+
+    for _ in 0..rng.range(1, cfg.max_properties.max(1) as u64) {
+        let src = if rng.chance(1, 6) {
+            WILDCARD.to_string()
+        } else {
+            name(rng.index(n))
+        };
+        let dst = Dst::prefix(prefixes[rng.index(prefixes.len())].clone());
+        spec.properties.push(match rng.index(4) {
+            0 => PropertySpec::reachability(src, dst),
+            1 => PropertySpec::waypoint(src, dst, name(rng.index(n))),
+            _ => PropertySpec::multipath(src, dst, rng.range(1, 4) as u32),
+        });
+    }
+    spec
+}
+
+/// A random lowered network with eBGP sessions between its routers. Without any session (all
+/// draws failed) it has no eBGP at all, so callers skip it.
+pub fn random_ebgp_network(rng: &mut Rng, cfg: &EbgpGenConfig) -> Network {
+    let spec = random_ebgp_spec(rng, cfg);
     Network::from_spec(&spec)
         .unwrap_or_else(|e| panic!("generated spec does not lower: {e}\n{}", spec.to_json()))
 }

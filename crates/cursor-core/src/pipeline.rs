@@ -2,7 +2,8 @@
 //!
 //! 1. **Slice** the property instances into independent [`Task`]s from the model alone. Prefix
 //!    destinations become BGP tasks (design.md, section 9); their route multiplexing graph is
-//!    built once per call and shared read-only by all of them.
+//!    built once per call and shared read-only by all of them. In a network with eBGP sessions
+//!    between its routers they become eBGP tasks instead, one per class of prefixes.
 //! 2. **Run** the tasks on a rayon pool created for the call, one [`Ctx`] per worker, reset at
 //!    the start of every task. Results are collected in task order.
 //! 3. **Merge** the clauses into one database in instance order. [`synthesize`] then
@@ -26,7 +27,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use cursor_bdd::Bdd;
-use cursor_model::{Network, PropertyKind, RouterId, Target, UpdateId};
+use cursor_model::{Network, Property, PropertyKind, RouterId, Target, UpdateId};
 use cursor_rules::{
     check_sequence, sequence, synthesize_ab, synthesize_levels, AbError, AbOptions, AbSearch,
     AbStats, ClauseDb, Lit, SubsumptionIndex, SynthError,
@@ -36,6 +37,7 @@ use serde::Serialize;
 
 use crate::bgp::{self, BgpEnv, BgpScratch, BgpSlice, BgpStats, Rmg};
 use crate::blocks::{plan_igp_task, BlockCut, IgpPlan};
+use crate::ebgp::{self, EbgpScratch, EbgpStats, Fabric};
 use crate::fwd::{multipath_violation, waypoint_violation, FwdScratch};
 use crate::igp::{self, connectivity, Connectivity, Graph, IgpOptions, IgpScratch, LabelDag};
 use crate::sym::{CoverError, CoverOrder, Ctx, TaskStats};
@@ -50,7 +52,8 @@ pub struct Options {
     /// Worker threads; 0 means one per core. The fallback uses at most 8, on large rule sets
     /// ([`AbOptions::threads`]).
     pub threads: usize,
-    /// Equal-cost multi-path forwarding; otherwise one next hop per state, the lowest link id.
+    /// Equal-cost multi-path forwarding; otherwise one next hop per state, the lowest link id
+    /// (over eBGP sessions, the lowest router id).
     pub ecmp: bool,
     /// Largest number of cubes the cover of one property instance's violation may have.
     pub max_cubes_per_property: usize,
@@ -67,8 +70,9 @@ pub struct Options {
     /// violation (some shortest path to the selected egress misses the waypoint), so an order
     /// safe under this reading is safe under the default one; but an instance can be violated
     /// at a corner under this reading only, and is then reported unsafe like any other.
-    /// Other instances are unaffected. Unlike `skip_covered` this changes what an instance
-    /// means, so [`analyze`] honours it as well.
+    /// Other instances are unaffected, among them all of a network with eBGP sessions between
+    /// its routers. Unlike `skip_covered` this changes what an instance means, so [`analyze`]
+    /// honours it as well.
     pub egress_waypoints: bool,
     /// When the stringent rules are cyclic, [`synthesize`] searches exactly on the A-B rules
     /// (`cursor_rules::synthesize_ab`): it finds an order or proves that none exists
@@ -86,15 +90,15 @@ pub struct Options {
     /// With [`AbSearch::Learn`]: dead ends per component before the solver takes over; 0 means
     /// no limit. A count, like `max_conflicts`.
     pub max_dead_ends: u64,
-    /// Order of the BDD variables in the IGP runs (connectivity, IGP and BGP tasks alike;
-    /// [`igp::VarOrder`]). `Boundary` applies to runs with targets; a run without targets
-    /// allocates on first use under either value. The violations are the same functions under
-    /// either order; time and node counts are not.
+    /// Order of the BDD variables in the IGP runs (connectivity, IGP and BGP tasks alike) and
+    /// the eBGP runs ([`igp::VarOrder`]). `Boundary` applies to runs with targets; a run without
+    /// targets allocates on first use under either value. The violations are the same functions
+    /// under either order; time, node counts and the covers are not.
     pub igp_order: igp::VarOrder,
     /// Runs of IGP tasks refine the update set ([`igp::run_refined`], design.md, section 7,
     /// "Refinement of the update set"): each run gets variables only for the updates whose
     /// links lie on shortest paths from its targets. The violations are the same functions
-    /// either way; time, node counts and the covers are not. Connectivity and BGP tasks
+    /// either way; time, node counts and the covers are not. Connectivity, BGP and eBGP tasks
     /// ignore it.
     pub igp_refine: bool,
     /// Variable order of cover extraction in every task ([`CoverOrder`], design.md, section
@@ -199,8 +203,8 @@ pub struct Stats {
     /// Waypoint instances towards prefixes read by egress ([`Options::egress_waypoints`]):
     /// computed in the first round without any label DAG, never deferred.
     pub egress_waypoint_instances: usize,
-    /// Garbage collections after a finished instance of a connectivity or IGP task, when the
-    /// task was over the node budget.
+    /// Garbage collections after a finished instance of a connectivity, IGP or eBGP task, when
+    /// the task was over the node budget.
     pub budget_collections: u64,
     /// Clauses before normalization.
     pub clauses_raw: usize,
@@ -231,6 +235,12 @@ pub struct Stats {
     pub bgp_igp_runs: u64,
     /// Of those, label DAGs for properties, run with the instance sources as targets.
     pub bgp_targeted_runs: u64,
+    /// Prefix classes routed by the eBGP executor.
+    pub ebgp_classes: u64,
+    /// Labels it created, one per router and AS-path length.
+    pub ebgp_labels: u64,
+    /// Routes announced to an eBGP neighbour that did not drop them.
+    pub ebgp_announcements: u64,
     /// Runs of the IGP executor made by IGP tasks: one per planned run, plus the extra rounds
     /// of [`Options::igp_refine`].
     pub igp_rounds: u64,
@@ -664,6 +674,11 @@ pub enum TaskKind {
         /// Index into [`BgpSlice::tasks`].
         task: u32,
     },
+    /// One prefix class of a network with eBGP sessions (design.md, section 9, "eBGP fabrics").
+    Ebgp {
+        /// Index into [`Slice::ebgp`].
+        class: u32,
+    },
 }
 
 /// One independent unit of symbolic execution.
@@ -679,15 +694,18 @@ pub struct Task {
 #[derive(Clone, Debug)]
 pub struct Slice {
     /// Tasks in a deterministic order: connectivity tasks by component, then IGP tasks by
-    /// destination, then BGP tasks by egress set.
+    /// destination, then BGP tasks by egress set or eBGP tasks by class.
     pub tasks: Vec<Task>,
     /// Instances found unsafe without a task (reachability between components that no update
     /// can join).
     pub static_unsafe: Vec<UnsafeInstance>,
     /// The contracted graph, if some reachability instance or a prefix destination needed it.
     pub connectivity: Option<Connectivity>,
-    /// Classes and tasks of the prefix destinations, if there are any.
+    /// Classes and tasks of the prefix destinations, if there are any and the network has no
+    /// eBGP sessions between its routers.
     pub bgp: Option<BgpSlice>,
+    /// Classes of the prefix destinations of a network with such sessions.
+    pub ebgp: Vec<ebgp::Class>,
 }
 
 /// Groups the property instances of `net` into tasks (design.md, section 10, step 1).
@@ -699,19 +717,21 @@ pub struct Slice {
 /// - Waypoint and multi-path to router `d`: one weighted IGP task per `d`, the sources being
 ///   the early-exit targets.
 /// - Prefix destinations: classes of prefixes with identical external facts, grouped into one
-///   BGP task per set of egress routers ([`bgp::slice`]).
+///   BGP task per set of egress routers ([`bgp::slice`]); with eBGP sessions between the
+///   routers, one task per class ([`ebgp::slice`]), which can find the network unsupported.
 pub fn slice(net: &Network) -> Result<Slice, Error> {
-    let need_conn = net
-        .properties
-        .iter()
-        .any(|p| p.kind == PropertyKind::Reachability || matches!(p.dst, Target::Prefix(_)));
+    let fabric = !net.ebgp.is_empty();
+    let need_conn = net.properties.iter().any(|p| match p.dst {
+        Target::Router(_) => p.kind == PropertyKind::Reachability,
+        Target::Prefix(_) => !fabric,
+    });
     let conn = need_conn.then(|| connectivity(net));
     let mut reach: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut weighted: BTreeMap<RouterId, Vec<u32>> = BTreeMap::new();
     let mut static_unsafe = Vec::new();
     for (i, p) in net.properties.iter().enumerate() {
         let Target::Router(d) = p.dst else {
-            // Prefix destinations: BGP tasks below.
+            // Prefix destinations: BGP or eBGP tasks below.
             continue;
         };
         match p.kind {
@@ -748,18 +768,31 @@ pub fn slice(net: &Network) -> Result<Slice, Error> {
         kind: TaskKind::Igp { dest },
         instances,
     }));
-    let bgp = conn.as_ref().and_then(|c| bgp::slice(net, c));
+    let bgp = match &conn {
+        Some(c) if !fabric => bgp::slice(net, c),
+        _ => None,
+    };
     if let Some(b) = &bgp {
         tasks.extend(b.tasks.iter().enumerate().map(|(t, bt)| Task {
             kind: TaskKind::Bgp { task: t as u32 },
             instances: bt.instances.clone(),
         }));
     }
+    let ebgp = if fabric {
+        ebgp::slice(net).map_err(|what| Error::Unsupported { what })?
+    } else {
+        Vec::new()
+    };
+    tasks.extend(ebgp.iter().enumerate().map(|(c, class)| Task {
+        kind: TaskKind::Ebgp { class: c as u32 },
+        instances: class.instances.clone(),
+    }));
     Ok(Slice {
         tasks,
         static_unsafe,
         connectivity: conn,
         bgp,
+        ebgp,
     })
 }
 
@@ -776,6 +809,8 @@ pub struct TaskOutput {
     pub stats: TaskStats,
     /// Counters of the BGP executor.
     pub bgp_stats: BgpStats,
+    /// Counters of the eBGP executor.
+    pub ebgp_stats: EbgpStats,
     /// Waypoint instances deferred by the first round of [`analyze_for_synthesis`], in the
     /// order they were met.
     pub deferred: Vec<Deferred>,
@@ -826,6 +861,8 @@ struct Env<'a> {
     conn: Option<&'a Connectivity>,
     bgp: Option<&'a BgpSlice>,
     rmg: Option<Rmg>,
+    ebgp: &'a [ebgp::Class],
+    fabric: Option<Fabric>,
     /// Some link weight depends on an update ([`Graph::is_dynamic`]).
     dynamic: bool,
 }
@@ -838,6 +875,7 @@ struct Worker {
     fwd: FwdScratch,
     targets: Vec<u32>,
     bgp: BgpScratch,
+    ebgp: EbgpScratch,
     plan: IgpPlan,
 }
 
@@ -850,6 +888,7 @@ impl Worker {
             fwd: FwdScratch::new(),
             targets: Vec::new(),
             bgp: BgpScratch::new(),
+            ebgp: EbgpScratch::new(),
             plan: IgpPlan::default(),
         }
     }
@@ -916,13 +955,25 @@ fn finish_instance(
     Ok(())
 }
 
-/// The node budget after a finished instance of a connectivity or IGP task, whose only live
-/// handles are those of `dag`: over budget, collect with the DAG as the roots, and fail only if
-/// the live nodes still take more than the share of the budget at which `igp::run` gives up.
+/// The states in which `p` is violated, where `dag` is the label DAG of a run towards its
+/// destination that settled its source.
+fn violation(ctx: &mut Ctx, dag: &LabelDag, p: &Property, fwd: &mut FwdScratch) -> Bdd {
+    match p.kind {
+        PropertyKind::Reachability => !dag.settled[p.src as usize],
+        PropertyKind::Waypoint { via } => waypoint_violation(&mut ctx.mgr, dag, p.src, via, fwd),
+        PropertyKind::MultiPath { min_paths } => {
+            multipath_violation(&mut ctx.mgr, dag, p.src, min_paths, fwd)
+        }
+    }
+}
+
+/// The node budget after a finished instance of a connectivity, IGP or eBGP task, whose only
+/// live handles are those of `dag`: over budget, collect with the DAG as the roots, and fail only
+/// if the live nodes still take more than the share of the budget at which `igp::run` gives up.
 ///
-/// Nothing else the task holds is read again: `fwd`'s handles are dropped here, the IGP
-/// scratch's queue is emptied at the start of every run before it is read, clauses hold no
-/// handles, and the violation was finished.
+/// Nothing else the task holds is read again: `fwd`'s handles are dropped here, the queues of
+/// the IGP and eBGP scratch are emptied at the start of every run before they are read, clauses
+/// hold no handles, and the violation was finished.
 fn fit_budget(
     ctx: &mut Ctx,
     dag: &mut LabelDag,
@@ -956,6 +1007,7 @@ fn run_task(
         fwd,
         targets,
         bgp: bscratch,
+        ebgp: escratch,
         plan,
     } = w;
     ctx.reset();
@@ -963,9 +1015,9 @@ fn run_task(
     ctx.set_cover_order(env.opts.cover_order);
     ctx.set_small_covers(env.opts.small_covers);
     let net = env.net;
-    // The connectivity and IGP tasks below hold no guard besides the run's own output while a
-    // run is in progress, so their runs may collect garbage. A BGP task holds route guards and
-    // cached label DAGs across its IGP runs and must not.
+    // The connectivity, IGP and eBGP tasks below hold no guard besides the run's own output
+    // while a run is in progress, so their runs may collect garbage. A BGP task holds route
+    // guards and cached label DAGs across its IGP runs and must not.
     let iopts = IgpOptions {
         ecmp: env.opts.ecmp,
         max_nodes: env.opts.max_bdd_nodes,
@@ -1013,7 +1065,7 @@ fn run_task(
                 .as_ref()
                 .expect("block-cut tree built for IGP tasks");
             // Restricted runs and static verdicts from the block-cut tree (`crate::blocks`).
-            let props: Vec<(u32, cursor_model::Property)> = task
+            let props: Vec<(u32, Property)> = task
                 .instances
                 .iter()
                 .map(|&i| (i, net.properties[i as usize]))
@@ -1064,15 +1116,7 @@ fn run_task(
                 };
                 ctx.stats.igp_rounds += u64::from(rounds);
                 for &(i, p) in &run.items {
-                    let viol = match p.kind {
-                        PropertyKind::Reachability => !dag.settled[p.src as usize],
-                        PropertyKind::Waypoint { via } => {
-                            waypoint_violation(&mut ctx.mgr, dag, p.src, via, fwd)
-                        }
-                        PropertyKind::MultiPath { min_paths } => {
-                            multipath_violation(&mut ctx.mgr, dag, p.src, min_paths, fwd)
-                        }
-                    };
+                    let viol = violation(ctx, dag, &p, fwd);
                     finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
                     fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
                 }
@@ -1111,7 +1155,7 @@ fn run_task(
                     limit: e.limit,
                 }
             };
-            let by_egress = |class: &bgp::Class, p: &cursor_model::Property| {
+            let by_egress = |class: &bgp::Class, p: &Property| {
                 env.opts.egress_waypoints && bgp::waypoint_announces(class, p)
             };
             // The label DAGs of the properties only need to be complete for the sources that
@@ -1201,6 +1245,36 @@ fn run_task(
                 }
             }
             out.bgp_stats = bscratch.stats;
+        }
+        TaskKind::Ebgp { class: c } => {
+            let class = &env.ebgp[c as usize];
+            let fabric = env.fabric.as_ref().expect("fabric built for eBGP tasks");
+            let too_large = |e: igp::TaskTooLarge| Error::TaskTooLarge {
+                what: format!(
+                    "the eBGP task for prefix {}{}",
+                    net.prefix_name(class.prefixes[0]),
+                    match class.prefixes.len() {
+                        1 => String::new(),
+                        n => format!(" and {} more", n - 1),
+                    }
+                ),
+                limit: e.limit,
+            };
+            targets.clear();
+            targets.extend(
+                task.instances
+                    .iter()
+                    .map(|&i| net.properties[i as usize].src),
+            );
+            escratch.stats = EbgpStats::default();
+            ebgp::run(ctx, fabric, &class.origins, targets, &iopts, escratch, dag)
+                .map_err(too_large)?;
+            for &i in &task.instances {
+                let viol = violation(ctx, dag, &net.properties[i as usize], fwd);
+                finish_instance(ctx, i, viol, env.opts, &mut out, &too_large)?;
+                fit_budget(ctx, dag, fwd, env.opts.max_bdd_nodes).map_err(too_large)?;
+            }
+            out.ebgp_stats = escratch.stats;
         }
     }
     // Every result above was checked for an overflow before it was read (`finish_instance`,
@@ -1329,6 +1403,8 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
         conn: sl.connectivity.as_ref(),
         bgp: sl.bgp.as_ref(),
         rmg,
+        fabric: (!sl.ebgp.is_empty()).then(|| Fabric::new(net)),
+        ebgp: &sl.ebgp,
     };
     if opts.egress_waypoints {
         if let Some(b) = &sl.bgp {
@@ -1369,10 +1445,12 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     let mut spans: Vec<(u32, usize, u32, u32)> = Vec::new();
     let mut ts = TaskStats::default();
     let mut bs = BgpStats::default();
+    let mut es = EbgpStats::default();
     let mut merge = |outputs: &[TaskOutput], base: usize, spans: &mut Vec<_>| {
         for (t, o) in outputs.iter().enumerate() {
             ts.add(&o.stats);
             bs.add(&o.bgp_stats);
+            es.add(&o.ebgp_stats);
             unsafe_instances.extend_from_slice(&o.unsafe_instances);
             spans.extend(o.spans.iter().map(|&(i, s, e)| (i, base + t, s, e)));
         }
@@ -1469,6 +1547,9 @@ fn run_pipeline(net: &Network, opts: &Options, lazy: bool) -> Result<Analysis, E
     stats.bgp_cost_tiers = bs.cost_tiers;
     stats.bgp_igp_runs = bs.igp_runs;
     stats.bgp_targeted_runs = bs.targeted_runs;
+    stats.ebgp_classes = es.classes;
+    stats.ebgp_labels = es.labels;
+    stats.ebgp_announcements = es.announcements;
     stats.igp_rounds = ts.igp_rounds;
     stats.cover_rebuilds = ts.cover_rebuilds;
     stats.cover_rebuilds_used = ts.cover_rebuilds_used;

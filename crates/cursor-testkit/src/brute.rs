@@ -1,6 +1,6 @@
 //! Brute force for tiny instances: concrete configurations, plain Dijkstra, a plain BiNode
-//! evaluation and concrete property checks. Enumerating configuration states is allowed here
-//! and only here (design.md, ground rule 1).
+//! evaluation (or [`PathVector`], in a network with eBGP sessions) and concrete property checks.
+//! Enumerating configuration states is allowed here and only here (design.md, ground rule 1).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -11,6 +11,8 @@ use cursor_core::sym::Ctx;
 use cursor_model::{
     Network, PrefixId, Presence, Property, PropertyKind, RouterId, SessionKind, Target,
 };
+
+use crate::path_vector::PathVector;
 
 /// Unreachable.
 pub const INF: u64 = u64::MAX;
@@ -193,7 +195,7 @@ pub fn violated(net: &Network, g: &Graph, applied: &[bool], prop: &Property, ecm
 }
 
 /// One concrete configuration: link weights, and on demand the forwarding towards each router
-/// and the BiNode selection for each prefix (both cached).
+/// and the BiNode selection or the eBGP routes for each prefix (all cached).
 pub struct State<'a> {
     net: &'a Network,
     g: &'a Graph,
@@ -202,6 +204,7 @@ pub struct State<'a> {
     w: Vec<Option<u32>>,
     fwd: BTreeMap<u32, Forwarding>,
     bgp: BTreeMap<PrefixId, Vec<Option<u32>>>,
+    ebgp: BTreeMap<PrefixId, PathVector>,
 }
 
 /// The ranking of design.md, section 9, on concrete numbers (smaller is better): class, local
@@ -231,6 +234,7 @@ impl<'a> State<'a> {
             w: weights(g, applied),
             fwd: BTreeMap::new(),
             bgp: BTreeMap::new(),
+            ebgp: BTreeMap::new(),
         }
     }
 
@@ -357,18 +361,39 @@ impl<'a> State<'a> {
         sel
     }
 
+    /// The routes to `prefix` over the eBGP sessions of this configuration.
+    pub fn path_vector(&mut self, prefix: PrefixId) -> &PathVector {
+        let (net, applied, ecmp) = (self.net, &self.applied, self.ecmp);
+        self.ebgp
+            .entry(prefix)
+            .or_insert_with(|| PathVector::new(net, applied, prefix, ecmp))
+    }
+
     /// Whether `prop` is violated in this configuration.
     ///
     /// Router destinations: see [`Forwarding::violated`]. Prefix destinations (Eq. 9): the
     /// route selected at `best(src)` with egress `e` is followed along the IGP towards `e`;
     /// reachability is violated without a route; waypoint `via` when there is a route,
     /// `via` is neither `src` nor `e`, and some forwarding path to `e` misses `via`; multi-path
-    /// `k` when there is no route or fewer than `k` forwarding paths to `e`.
+    /// `k` when there is no route or fewer than `k` forwarding paths to `e`. With eBGP sessions
+    /// the same is asked of the hop-by-hop paths of [`State::path_vector`].
     pub fn violated(&mut self, prop: &Property) -> bool {
         match prop.dst {
             Target::Router(d) => {
                 let g = self.g;
                 self.forwarding(d).violated(g, prop)
+            }
+            Target::Prefix(p) if !self.net.ebgp.is_empty() => {
+                let s = prop.src;
+                let routes = self.path_vector(p);
+                match prop.kind {
+                    PropertyKind::Reachability => routes.tables[s as usize].is_empty(),
+                    PropertyKind::Waypoint { via } => routes.some_path_avoids(s, via),
+                    PropertyKind::MultiPath { min_paths } => {
+                        let k = u64::from(min_paths);
+                        routes.paths(s, k) < k
+                    }
+                }
             }
             Target::Prefix(p) => {
                 let s = prop.src;
@@ -419,12 +444,12 @@ pub fn safe_order_exists(net: &Network, g: &Graph, ecmp: bool) -> bool {
     let full = 1usize << n;
     let mut ok = vec![false; full];
     for m in 0..full {
-        let a = assignment(n, m as u64);
-        let mut st = State::new(net, g, &a, ecmp);
-        if net.properties.iter().any(|p| st.violated(p)) {
+        if m > 0 && !(0..n).any(|u| m >> u & 1 == 1 && ok[m & !(1 << u)]) {
             continue;
         }
-        ok[m] = m == 0 || (0..n).any(|u| m >> u & 1 == 1 && ok[m & !(1 << u)]);
+        let a = assignment(n, m as u64);
+        let mut st = State::new(net, g, &a, ecmp);
+        ok[m] = !net.properties.iter().any(|p| st.violated(p));
     }
     ok[full - 1]
 }

@@ -34,12 +34,20 @@ fn is_zero_u8(v: &u8) -> bool {
 pub struct Spec {
     /// Router names; the position is the router id.
     pub routers: Vec<String>,
+    /// AS numbers. Every router with an eBGP session needs one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asns: Vec<AsnSpec>,
     /// Bidirectional IGP links of the initial configuration.
     pub links: Vec<LinkSpec>,
     /// iBGP sessions of the initial configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ibgp: Vec<SessionSpec>,
-    /// External (eBGP-learned) routes of the initial configuration.
+    /// eBGP sessions between two routers of `routers` in the initial configuration. Each one runs
+    /// over a cable of its own between its two routers, so the cable is not listed in `links`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebgp: Vec<RouterPair>,
+    /// Routes that a router originates, or learns over eBGP from outside `routers`, in the
+    /// initial configuration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external: Vec<ExternalSpec>,
     /// Named updates; the position is the update id.
@@ -73,6 +81,26 @@ impl Spec {
     /// Indented JSON.
     pub fn to_json_pretty(&self) -> String {
         serde_json::to_string_pretty(self).expect("spec serialization cannot fail")
+    }
+}
+
+/// The AS number of a router.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsnSpec {
+    /// The router.
+    pub router: String,
+    /// Its AS number, 2 or 4 octets.
+    pub asn: u32,
+}
+
+impl AsnSpec {
+    /// `router` belongs to AS `asn`.
+    pub fn new(router: impl Into<String>, asn: u32) -> Self {
+        AsnSpec {
+            router: router.into(),
+            asn,
+        }
     }
 }
 
@@ -281,6 +309,16 @@ pub struct RouterPair {
     pub b: String,
 }
 
+impl RouterPair {
+    /// The pair of `a` and `b`.
+    pub fn new(a: impl Into<String>, b: impl Into<String>) -> Self {
+        RouterPair {
+            a: a.into(),
+            b: b.into(),
+        }
+    }
+}
+
 /// A router and a prefix naming an external route.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -307,6 +345,10 @@ pub enum Delta {
     RemoveSession(RouterPair),
     /// Replace the iBGP session between `a` and `b` (in either orientation) by this one.
     SetSession(SessionSpec),
+    /// Add an eBGP session, with its cable, between two routers that have none.
+    AddEbgp(RouterPair),
+    /// Remove the eBGP session between two routers, with its cable.
+    RemoveEbgp(RouterPair),
     /// Add an external route.
     AddExternal(ExternalSpec),
     /// Remove an external route.
@@ -340,10 +382,7 @@ impl Delta {
     }
     /// `remove_link`.
     pub fn remove_link(a: impl Into<String>, b: impl Into<String>) -> Self {
-        Delta::RemoveLink(RouterPair {
-            a: a.into(),
-            b: b.into(),
-        })
+        Delta::RemoveLink(RouterPair::new(a, b))
     }
     /// `add_session`.
     pub fn add_session(a: impl Into<String>, b: impl Into<String>, kind: SessionKind) -> Self {
@@ -351,14 +390,19 @@ impl Delta {
     }
     /// `remove_session`.
     pub fn remove_session(a: impl Into<String>, b: impl Into<String>) -> Self {
-        Delta::RemoveSession(RouterPair {
-            a: a.into(),
-            b: b.into(),
-        })
+        Delta::RemoveSession(RouterPair::new(a, b))
     }
     /// `set_session`.
     pub fn set_session(a: impl Into<String>, b: impl Into<String>, kind: SessionKind) -> Self {
         Delta::SetSession(SessionSpec::new(a, b, kind))
+    }
+    /// `add_ebgp`.
+    pub fn add_ebgp(a: impl Into<String>, b: impl Into<String>) -> Self {
+        Delta::AddEbgp(RouterPair::new(a, b))
+    }
+    /// `remove_ebgp`.
+    pub fn remove_ebgp(a: impl Into<String>, b: impl Into<String>) -> Self {
+        Delta::RemoveEbgp(RouterPair::new(a, b))
     }
     /// `add_external`.
     pub fn add_external(route: ExternalSpec) -> Self {

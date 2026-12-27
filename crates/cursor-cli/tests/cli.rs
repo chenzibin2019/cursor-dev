@@ -607,6 +607,52 @@ fn examples() {
     );
 }
 
+/// `examples/ebgp.json` (two leaves whose uplinks move from an old spine to a new one of the same
+/// AS) gives its documented rules, and instances next to it that have no meaning are refused.
+#[test]
+fn ebgp_example() {
+    let text = std::fs::read_to_string(example("ebgp.json")).unwrap();
+    let synth = |text: &str| run_with(&["synth", "-", "--rules"], Some(text.as_bytes()));
+    let r = synth(&text);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let out: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(
+        out["levels"],
+        serde_json::json!([["add1", "add2"], ["rm1", "rm2"]])
+    );
+    let rule = |a: &str, b: &str| {
+        serde_json::json!({"one_of": [a], "before_last_of": [b],
+                           "property": "reachability leaf1 -> prefix rack2"})
+    };
+    let rules = [
+        rule("add1", "rm1"),
+        rule("add2", "rm1"),
+        rule("add1", "rm2"),
+        rule("add2", "rm2"),
+    ];
+    let have = out["rule_list"].as_array().unwrap();
+    assert_eq!(have.len(), rules.len(), "{have:?}");
+    assert!(rules.iter().all(|r| have.contains(r)), "{have:?}");
+
+    // What the model has no meaning for is refused with the names.
+    let bad = |from: &str, to: &str, needles: &[&str]| {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        assert_failure(&synth(&text.replace(from, to)), needles);
+    };
+    bad("65002", "65000", &["leaf2", "old", "65000"]);
+    bad("65001", "65535", &["leaf1", "65535"]);
+    bad(
+        r#""external""#,
+        r#""ibgp": [{"a": "old", "b": "new", "kind": "peer"}], "external""#,
+        &["unsupported", "iBGP", "old", "new"],
+    );
+    bad(
+        r#""prefix": "rack2"}],"#,
+        r#""prefix": "rack2", "local_pref": 200}],"#,
+        &["unsupported", "local_pref", "rack2", "leaf2"],
+    );
+}
+
 /// `gen --waypoints-only` keeps only the waypoint properties of `primary`; `synth
 /// --egress-waypoints` reads all of them by egress, with no IGP run, and finds an order.
 #[test]
@@ -935,6 +981,12 @@ fn clos_refresh() {
     let f = summary_fields(&r.stderr);
     assert_eq!(&f[1..6], ["84", "32", "952", "16", "0"]);
     assert_eq!(f[7], "learn");
+    // eBGP on all 256 cables, no IGP and no iBGP.
+    let spec: Value = serde_json::from_str(&std::fs::read_to_string(&instance).unwrap()).unwrap();
+    assert_eq!(spec["links"], serde_json::json!([]));
+    assert_eq!(spec["ibgp"], Value::Null);
+    assert_eq!(spec["ebgp"].as_array().unwrap().len(), 256);
+    assert_eq!(spec["asns"].as_array().unwrap().len(), 84);
     let r = run(&[
         "synth",
         s(&instance),
@@ -951,7 +1003,12 @@ fn clos_refresh() {
     let tight = gen_with(&dir, "clos-refresh", "clos:8", "0", &["--min-paths", "15"]);
     let r = run(&["synth", s(&tight)]);
     assert_eq!(r.code, 5, "{}", r.stderr);
-    assert!(r.stderr.contains("with at least 15 paths"), "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("multipath t0.0 -> prefix rack1.0 with at least 15 paths"),
+        "{}",
+        r.stderr
+    );
 
     assert_failure(
         &run(&[

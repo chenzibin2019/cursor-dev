@@ -83,7 +83,10 @@ pub struct Graph {
 }
 
 /// Builds CSR rows from `(row, item)` pairs given in ascending item order.
-fn csr(rows: usize, pairs: impl Iterator<Item = (u32, u32)> + Clone) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn csr(
+    rows: usize,
+    pairs: impl Iterator<Item = (u32, u32)> + Clone,
+) -> (Vec<u32>, Vec<u32>) {
     let mut start = vec![0u32; rows + 1];
     for (r, _) in pairs.clone() {
         start[r as usize + 1] += 1;

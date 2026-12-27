@@ -13,6 +13,8 @@ pub struct Config {
     pub links: BTreeSet<(String, String, u32, u32)>,
     /// `(a, b, kind)`; peer sessions with `a < b` by name, client sessions reflector first.
     pub sessions: BTreeSet<(String, String, SessionKind)>,
+    /// eBGP sessions `(a, b)` with `a < b` by name.
+    pub ebgp: BTreeSet<(String, String)>,
     /// `(router, prefix, local_pref, as_path_len, origin, med)`.
     pub externals: BTreeSet<(String, String, u32, u32, u8, u32)>,
 }
@@ -31,6 +33,7 @@ struct State {
     links: BTreeMap<(String, String), BTreeMap<String, u32>>,
     /// Unordered pair -> `(a, b, kind)` as written.
     sessions: BTreeMap<(String, String), (String, String, SessionKind)>,
+    ebgp: BTreeSet<(String, String)>,
     externals: BTreeMap<(String, String), (u32, u32, u8, u32)>,
 }
 
@@ -51,6 +54,9 @@ impl State {
                 s.sessions.insert(key(&x.a, &x.b), v).is_none(),
                 "duplicate session"
             );
+        }
+        for x in &spec.ebgp {
+            assert!(s.ebgp.insert(key(&x.a, &x.b)), "duplicate eBGP session");
         }
         for e in &spec.external {
             let v = (e.local_pref, e.as_path_len, e.origin, e.med);
@@ -106,6 +112,12 @@ impl State {
                     "set_session: none"
                 );
             }
+            Delta::AddEbgp(x) => {
+                assert!(self.ebgp.insert(key(&x.a, &x.b)), "add_ebgp: exists");
+            }
+            Delta::RemoveEbgp(x) => {
+                assert!(self.ebgp.remove(&key(&x.a, &x.b)), "remove_ebgp: none");
+            }
             Delta::AddExternal(e) => {
                 let v = (e.local_pref, e.as_path_len, e.origin, e.med);
                 let k = (e.router.clone(), e.prefix.clone());
@@ -144,6 +156,7 @@ impl State {
                     SessionKind::Client => (a.clone(), b.clone(), *k),
                 })
                 .collect(),
+            ebgp: self.ebgp.clone(),
             externals: self
                 .externals
                 .iter()
